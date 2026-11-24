@@ -10,14 +10,17 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import fnmatch
 import json
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import tomllib
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
@@ -122,6 +125,91 @@ def load_schema(name: str, kit: Path = KIT) -> dict:
     return json.loads((kit / "schemas" / f"{name}.json").read_text())
 
 
+def safe_rel_path(root: Path, rel: str, globs: list[str]) -> Path | None:
+    """`rel` (model output) as a path inside `root` that matches the test globs, else None."""
+    if not rel or rel.startswith("-") or Path(rel).is_absolute() or ".." in Path(rel).parts:
+        return None
+    if not any(fnmatch.fnmatch(rel, g) for g in globs):
+        return None
+    p = (root / rel).resolve()
+    return p if p.is_relative_to(root.resolve()) else None
+
+
+_FIRST_E = re.compile(r"^E\s+(\S.*)$", re.M)
+
+
+def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, str]:
+    """True only for a real assertion failure (or an exception the finding itself names).
+
+    Errors (setup problems), NameError/ImportError in the test and the like give None.
+    """
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        return None, f"no readable junit report: {exc}"
+    cases = list(root.iter("testcase"))
+    if len(cases) != 1:
+        return None, f"expected one test case, saw {len(cases)}"
+    case = cases[0]
+    if case.find("error") is not None:
+        return None, "test errored (setup or collection), not a failed assertion"
+    failure = case.find("failure")
+    if failure is None:
+        return False, "test passed"
+    text = (failure.get("message") or "") + "\n" + (failure.text or "")
+    m = _FIRST_E.search(text)
+    first = m.group(1) if m else (failure.get("message") or "")
+    if re.match(r"(assert\b|AssertionError)", first):
+        return True, "assertion failed"
+    exc = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(Error|Exception)\b", first)
+    if exc and exc.group(0) in finding_failure:
+        return True, f"{exc.group(0)} named in the finding"
+    return None, f"test failed with {first[:80]!r}, not an assertion"
+
+
+def advance_main(repo: Path, key: str) -> None:
+    """Fast-forward local `main` to harness/<KEY> with no checkout and no merge commit."""
+    branch = f"harness/{key}"
+    head_ref = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    if head_ref == "refs/heads/main":
+        raise HarnessError("main is checked out in the fixture repo; refusing to move it")
+    old = _git(repo, "rev-parse", "main").strip()
+    anc = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", "main", branch],
+        capture_output=True,
+        check=False,
+    )
+    if anc.returncode != 0:
+        raise HarnessError(
+            f"main ({old[:10]}) is not an ancestor of {branch}; not fast-forwardable"
+        )
+    _git(repo, "update-ref", "refs/heads/main", branch, old)
+
+
+def _attempts_path(kit: Path) -> Path:
+    return kit / "work" / "reviewer-attempts.json"
+
+
+def attempts(kit: Path) -> dict:
+    try:
+        return json.loads(_attempts_path(kit).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_attempts(kit: Path, data: dict) -> None:
+    p = _attempts_path(kit)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(p)
+
+
 # ---------- pipeline steps ----------
 
 
@@ -182,9 +270,10 @@ class Runner:
         self, prompt: str, schema: dict, cwd: Path | None = None, tools: list[str] | None = None
     ):
         cap = float(self.cfg.get("review", {}).get("max_usd_per_card", 3.0))
-        if self.cost > cap:
+        per_call = float(self.cfg.get("claude", {}).get("max_usd_per_call", 0.75))
+        if self.cost + per_call > cap:
             raise HarnessError(
-                f"review budget of ${cap:.2f} per card exceeded (spent ${self.cost:.2f})"
+                f"review budget of ${cap:.2f} per card would be exceeded (spent ${self.cost:.2f})"
             )
         result, cost = self.claude(prompt, schema, cwd, tools)
         self.cost += cost
@@ -212,12 +301,21 @@ class Runner:
         }
 
     def prove(self, f: dict) -> dict:
-        """Write a failing test in a scratch worktree, then re-run it in a clean one."""
+        """Write a failing test in a scratch worktree, then re-run it in a clean one.
+
+        Everything in the model's answer (paths, test id) is untrusted: paths must stay inside the
+        worktrees and match the test globs; the outcome must be a real assertion failure.
+        """
         schema = load_schema("proof", self.kit)
         test_one = self.cfg["commands"]["test_one"]
+        globs = self.cfg["commands"].get("test_globs", ["tests/*"])
         py = shlex.split(test_one)[0]
         tools = ["Read", "Write", "Edit", f"Bash({py} -m pytest *)"]
         timeout = int(self.cfg.get("gates", {}).get("cmd_timeout_s", 600))
+
+        def none(res: dict, why: str) -> dict:
+            return {"finding_id": f["id"], "proven": None, "note": why, **res}
+
         with worktree(self.repo, self.head) as scratch:
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
@@ -227,21 +325,24 @@ class Runner:
             res = self._claude(prompt, schema, scratch, tools)
             validate(res, schema)
             if res["could_not_prove_because"] or not res["test_id"]:
-                return {"finding_id": f["id"], "proven": None, **res}
-            src = scratch / res["test_file"]
-            if not src.is_file():
-                return {"finding_id": f["id"], "proven": None, **res}
+                return none(res, "the prover could not write a failing test")
+            tid, tfile = res["test_id"], res["test_file"]
+            if tid.startswith("-") or tid.split("::")[0] != tfile:
+                return none(res, "test_id does not belong to test_file")
             with worktree(self.repo, self.head) as clean:
-                dest = clean / res["test_file"]
+                src = safe_rel_path(scratch, tfile, globs)
+                dest = safe_rel_path(clean, tfile, globs)
+                if src is None or dest is None or not src.is_file():
+                    return none(res, "test_file is outside the worktree or not a test path")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dest)
-                code, _ = run_cmd(test_one, clean, timeout, {"id": res["test_id"]})
-        # pytest exit 1 = the test ran and failed. Other codes (2 usage/collection, 5 none) prove nothing.  # noqa: E501
-        return {
-            "finding_id": f["id"],
-            "proven": True if code == 1 else (False if code == 0 else None),
-            **res,
-        }
+                xml = Path(tempfile.mkdtemp(prefix="harness-junit-")) / "r.xml"
+                try:
+                    run_cmd(f"{test_one} --junitxml={xml}", clean, timeout, {"id": tid})
+                    proven, why = proof_outcome(xml, f["failure"])
+                finally:
+                    shutil.rmtree(xml.parent, ignore_errors=True)
+        return {"finding_id": f["id"], "proven": proven, "note": why, **res}
 
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
@@ -293,6 +394,23 @@ class Runner:
         if not m:
             raise HarnessError(f"cannot read the ticket key from card title {card['title']!r}")
         key, cid = m.group(1), card["id"]
+        seen = attempts(self.kit)
+        if (
+            seen.get(cid, 0) >= 1
+        ):  # one failed or interrupted attempt per card, then a human decides
+            self.kanban(
+                [
+                    "block",
+                    cid,
+                    "--kind",
+                    "needs_input",
+                    "reviewer runner: this card was already attempted once and did not finish; "
+                    "not reviewing it again automatically",
+                ]
+            )
+            return f"gave up {cid}"
+        seen[cid] = seen.get(cid, 0) + 1
+        save_attempts(self.kit, seen)
         self.kanban(
             ["claim", cid, "--ttl", str(self.cfg.get("review", {}).get("claim_ttl_s", 1800))]
         )
@@ -302,13 +420,13 @@ class Runner:
             while not stop.wait(60):
                 try:
                     self.kanban(["heartbeat", cid, "--note", "review running"])
-                except HarnessError:
-                    pass
+                except HarnessError as exc:
+                    print(f"heartbeat for {cid} failed: {exc}", file=sys.stderr)
 
         threading.Thread(target=beat, daemon=True).start()
         try:
             report = self.review(key, self.kit / "work" / "runs" / key)
-        except (HarnessError, OSError, ValueError, KeyError) as exc:
+        except (HarnessError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
             stop.set()
             self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
             return f"failed {cid}"
@@ -321,7 +439,17 @@ class Runner:
         if d["blocking"] or d["blocking_unproven"]:
             self.kanban(["block", cid, "--kind", "needs_input", summary + " (see review.json)"])
             return f"blocked {cid}"
+        try:
+            advance_main(self.repo, key)
+        except HarnessError as exc:
+            self.kanban(
+                ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]
+            )
+            return f"blocked {cid}"
         self.kanban(["complete", cid, "--summary", summary, "--metadata", json.dumps(report)])
+        seen = attempts(self.kit)
+        seen.pop(cid, None)
+        save_attempts(self.kit, seen)
         return f"completed {cid}"
 
 

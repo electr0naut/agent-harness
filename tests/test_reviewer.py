@@ -82,23 +82,27 @@ FINDING = {
 }
 
 
-def fake_claude(verdict="stands", test_fails=True, raise_on=None):
+def fake_claude(
+    verdict="stands", test_fails=True, raise_on=None, body=None, test_file=None, test_id=None
+):
     def call(prompt, schema, cwd, tools):
         if raise_on:
-            raise HarnessError(raise_on)
+            raise raise_on if isinstance(raise_on, BaseException) else HarnessError(raise_on)
         if "refutations" in schema["properties"]:
             return {
                 "refutations": [
                     {"finding_id": "F1", "verdict": verdict, "reason": "r", "counter_evidence": "c"}
                 ]
             }, 0.02
-        body = "def test_half():\n    assert " + ("False" if test_fails else "True") + "\n"
+        text = body or (
+            "def test_half():\n    assert " + ("False" if test_fails else "True") + "\n"
+        )
         (cwd / "tests").mkdir(exist_ok=True)
-        (cwd / "tests" / "test_proof.py").write_text(body)
+        (cwd / "tests" / "test_proof.py").write_text(text)
         return {
             "finding_id": "F1",
-            "test_id": "tests/test_proof.py::test_half",
-            "test_file": "tests/test_proof.py",
+            "test_id": test_id or "tests/test_proof.py::test_half",
+            "test_file": test_file or "tests/test_proof.py",
             "could_not_prove_because": "",
         }, 0.05
 
@@ -226,3 +230,122 @@ def test_budget_cap_blocks(world):
     r, k, _ = runner((kit, repo, run, cfg), [FINDING])
     assert r.run_once() == "failed t_9"
     assert "budget" in k.calls[-1][-1]
+
+
+# ---- review fixes: untrusted model output, retries, advancing main ----
+
+
+@pytest.mark.parametrize(
+    "bad", ["/etc/hostname", "../../x.py", "tests/../../x.py", "-p/x", "src/not_a_test.py"]
+)
+def test_prove_refuses_paths_outside_the_worktree(world, bad, tmp_path):
+    kit, repo, run, cfg = world
+    r, k, _ = runner(world, [FINDING], claude=fake_claude(test_file=bad, test_id=f"{bad}::t"))
+    r.head = "harness/PRC-1"
+    proof = r.prove(FINDING)
+    assert proof["proven"] is None
+    assert not (repo / "x.py").exists() and not (tmp_path / "x.py").exists()
+
+
+def test_prove_refuses_test_id_with_dash_or_other_file(world):
+    r, k, _ = runner(world, [FINDING], claude=fake_claude(test_id="-p evil::t"))
+    r.head = "harness/PRC-1"
+    assert r.prove(FINDING)["proven"] is None
+    r2, _, _ = runner(world, [FINDING], claude=fake_claude(test_id="tests/other.py::test_half"))
+    r2.head = "harness/PRC-1"
+    assert r2.prove(FINDING)["proven"] is None
+
+
+def test_a_crashing_proof_test_is_not_proof(world):
+    r, k, run = runner(
+        world,
+        [FINDING],
+        claude=fake_claude(body="def test_half():\n    assert undefined_name == 1\n"),
+    )
+    r.head = "harness/PRC-1"
+    proof = r.prove(FINDING)
+    assert proof["proven"] is None and "NameError" in proof["note"]
+    # a crashing test must not become a "proven" defect; the finding still stands unproven
+    r2, k2, run2 = runner(
+        world,
+        [FINDING],
+        claude=fake_claude(body="def test_half():\n    assert undefined_name == 1\n"),
+    )
+    assert r2.run_once() == "blocked t_9"
+    d = json.loads((run2 / "review.json").read_text())["decision"]
+    assert d["blocking"] == [] and d["blocking_unproven"] == ["F1"]
+
+
+def test_assertion_failure_is_proof(world):
+    r, k, run = runner(world, [FINDING])
+    r.head = "harness/PRC-1"
+    assert r.prove(FINDING)["proven"] is True
+
+
+def test_exception_named_in_the_finding_counts(world):
+    body = "def test_half():\n    raise ZeroDivisionError('x')\n"
+    r, k, run = runner(world, [FINDING], claude=fake_claude(body=body))
+    r.head = "harness/PRC-1"
+    f = {**FINDING, "failure": "half(0) raises ZeroDivisionError"}
+    assert r.prove(f)["proven"] is True
+
+
+def test_timeout_blocks_transient_not_left_claimed(world):
+    r, k, _ = runner(
+        world, [FINDING], claude=fake_claude(raise_on=subprocess.TimeoutExpired("claude", 900))
+    )
+    assert r.run_once() == "failed t_9"
+    assert k.calls[-1][:4] == ["block", "t_9", "--kind", "transient"]
+
+
+def test_second_attempt_is_not_reviewed_again(world):
+    r, k, _ = runner(world, [FINDING], claude=fake_claude(raise_on="boom"))
+    assert r.run_once() == "failed t_9"
+    r2, k2, _ = runner(world, [FINDING])
+    assert r2.run_once() == "gave up t_9"
+    assert [c[0] for c in k2.calls] == ["list", "block"]
+    assert k2.calls[-1][3] == "needs_input" or "needs_input" in k2.calls[-1]
+
+
+def test_clean_review_fast_forwards_main(world):
+    kit, repo, run, cfg = world
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "completed t_9"
+    assert git(repo, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-1")
+
+
+def test_blocked_review_does_not_move_main(world):
+    kit, repo, run, cfg = world
+    before = git(repo, "rev-parse", "main")
+    r, k, _ = runner(world, [FINDING])
+    assert r.run_once() == "blocked t_9"
+    assert git(repo, "rev-parse", "main") == before
+
+
+def test_main_not_an_ancestor_blocks_the_card(world):
+    kit, repo, run, cfg = world
+    git(repo, "checkout", "-q", "main")
+    (repo / "other.txt").write_text("x")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "diverge")
+    git(repo, "checkout", "-q", "harness/PRC-1")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "not an ancestor" in k.calls[-1][-1]
+
+
+def test_main_checked_out_is_refused(world):
+    kit, repo, run, cfg = world
+    git(repo, "checkout", "-q", "main")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "checked out" in k.calls[-1][-1]
+
+
+def test_budget_checked_before_the_call_that_would_overshoot(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["max_usd_per_card"] = 0.5
+    cfg["claude"] = {"max_usd_per_call": 0.75}
+    r, k, _ = runner((kit, repo, run, cfg), [FINDING])
+    assert r.run_once() == "failed t_9"
+    assert "would be exceeded" in k.calls[-1][-1]
