@@ -3,6 +3,7 @@ Description=Harness host reviewer runner (one pass)
 
 [Service]
 Type=oneshot
+Environment=PATH=/home/ubay/.local/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=/srv/lab/agent-harness
 ExecStart=/srv/lab/agent-harness/.venv/bin/python -m harness.reviewer
 TimeoutStartSec=3600

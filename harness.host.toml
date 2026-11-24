@@ -10,7 +10,7 @@ work_dir = "/srv/lab/agent-harness/work"
 ledger = "/srv/lab/agent-harness/work/ledger.jsonl"
 
 [claude]
-bin = "claude"
+bin = "/home/ubay/.local/bin/claude"
 permission_mode = "acceptEdits"
 stage_timeout_s = 1800
 allowed_tools = [
