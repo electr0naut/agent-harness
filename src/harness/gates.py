@@ -114,6 +114,8 @@ def _step(command: str, cwd: Path, timeout_s: int) -> dict:
 
 
 def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
+    if not acs:
+        raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
     commands = cfg["commands"]
     max_per_ac = int(cfg.get("tests", {}).get("max_per_ac", 3))
     timeout_s = int(cfg.get("gates", {}).get("cmd_timeout_s", DEFAULT_TIMEOUT_S))
@@ -159,8 +161,6 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs:
         pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
 
     valid_set = set(valid)
-    if not acs:
-        raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
     mapping: dict[str, list[str]] = {}
     for entry in implement.get("ac_tests", []):
         mapping.setdefault(entry["ac"], []).extend(entry.get("test_ids", []))
