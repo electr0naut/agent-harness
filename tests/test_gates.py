@@ -6,9 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from harness.gates import run_gates
+from harness import HarnessError
+from harness.gates import main as gates_main
+from harness.gates import run_gates as _run_gates
 
 PY = sys.executable
+
+
+def run_gates(cfg, repo, base, head, implement, acs=None):
+    """Criteria default to the ones named in the implement map (or AC1) unless given."""
+    names = acs or [e["ac"] for e in implement["ac_tests"]] or ["AC1"]
+    return _run_gates(cfg, repo, base, head, implement, names)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -189,3 +197,82 @@ def test_worktrees_are_cleaned_up(repo, cfg):
     run_gates(cfg, r, base, head, impl())
     assert "worktree" not in git(r, "worktree", "list").replace(str(r), "").replace("main", "")
     assert len(git(r, "worktree", "list").splitlines()) == 1
+
+
+def test_criterion_left_out_by_implementer_is_missing(repo, cfg):
+    r, base = repo
+    head = commit(
+        r,
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            "tests/test_sub.py": "from calc import sub\n\ndef test_sub():\n    assert sub(3, 1) == 2\n",  # noqa: E501
+        },
+        "head",
+    )
+    only_ac1 = impl(("AC1", ["tests/test_sub.py::test_sub"]))
+    rep = run_gates(cfg, r, base, head, only_ac1, acs=["AC1", "AC2"])
+    assert rep["missing_acs"] == ["AC2"]
+    assert rep["passed"] is False
+
+
+def test_empty_ac_map_makes_every_criterion_missing(repo, cfg):
+    r, base = repo
+    head = commit(r, {"README.md": "x\n"}, "head")
+    rep = run_gates(cfg, r, base, head, {"ac_tests": [], "extra_tests": []}, acs=["AC1", "AC2"])
+    assert rep["missing_acs"] == ["AC1", "AC2"]
+    assert rep["passed"] is False
+
+
+def test_no_criteria_is_an_error(repo, cfg):
+    r, base = repo
+    head = commit(r, {"README.md": "x\n"}, "head")
+    with pytest.raises(HarnessError, match="no acceptance criteria"):
+        _run_gates(cfg, r, base, head, impl(), [])
+
+
+def test_collection_error_on_base_is_an_error_not_no_tests(tmp_path, cfg):
+    r = tmp_path / "broken"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    base = commit(
+        r,
+        {"calc.py": "def add(a, b):\n    return a + b\n", "tests/test_old.py": "def test_old(:\n"},
+        "base",
+    )
+    head = commit(
+        r,
+        {
+            "tests/test_old.py": "from calc import add\n\ndef test_old():\n    assert add(1, 1) == 2\n"  # noqa: E501
+        },
+        "head",
+    )
+    with pytest.raises(HarnessError, match=r"collecting tests failed on base"):
+        run_gates(cfg, r, base, head, impl(("AC1", ["tests/test_old.py::test_old"])))
+
+
+def test_collection_error_on_head_is_an_error(repo, cfg):
+    r, base = repo
+    head = commit(r, {"tests/test_new.py": "def test_x(:\n"}, "head")
+    with pytest.raises(HarnessError, match=r"collecting tests failed on head"):
+        run_gates(cfg, r, base, head, impl())
+
+
+def test_cli_exits_2_on_collection_error_and_missing_acs_flag(repo, tmp_path, cfg):
+    r, base = repo
+    head = commit(r, {"tests/test_new.py": "def test_x(:\n"}, "head")
+    toml = tmp_path / "h.toml"
+    c = cfg["commands"]
+    toml.write_text(
+        "[commands]\n"
+        + "".join(f"{k} = {v!r}\n".replace("'", '"') for k, v in c.items() if isinstance(v, str))
+        + f'test_globs = ["tests/*"]\n[tests]\nmax_per_ac = 3\n[gates]\ncmd_timeout_s = 60\n'  # noqa: F541
+    )
+    imp = tmp_path / "i.json"
+    imp.write_text('{"ac_tests": [], "extra_tests": []}')
+    ready = tmp_path / "r.json"
+    ready.write_text('{"acceptance_criteria": [{"id": "AC1", "text": "t"}]}')
+    base_args = ["--config", str(toml), "--repo", str(r), "--base", base, "--head", head]
+    assert gates_main([*base_args, "--implement", str(imp), "--acs", str(ready)]) == 2
+    with pytest.raises(SystemExit) as exc:
+        gates_main([*base_args, "--implement", str(imp)])
+    assert exc.value.code == 2

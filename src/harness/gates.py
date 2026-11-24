@@ -5,7 +5,7 @@ all runs happen in temporary git worktrees that are removed afterwards.
 
 Usage:
     python -m harness.gates --config harness.toml --repo <path> --base <sha> --head <sha> \
-        --implement implement.json [--report gates.json]
+        --implement implement.json --acs readiness.json [--report gates.json]
 Exit code: 0 when the gates pass, 1 when they fail, 2 on a harness error.
 """
 
@@ -94,13 +94,16 @@ def is_test_file(path: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, g) for g in globs)
 
 
-def collect_ids(cmd: str, regex: str, cwd: Path, timeout_s: int) -> list[str]:
+def collect_ids(cmd: str, regex: str, cwd: Path, timeout_s: int, label: str) -> list[str]:
+    """Test ids from the collect command. A collection failure is an error, not "no tests"."""
     code, out = run_cmd(cmd, cwd, timeout_s)
+    if code not in (0, 5):  # 5 = pytest "no tests collected": a legitimate empty result
+        tail = "\n".join(out.strip().splitlines()[-8:])
+        raise HarnessError(
+            f"collecting tests failed on {label} with exit {code} ({cmd!r}):\n{tail}"
+        )
     pattern = re.compile(regex)
-    ids = [line.strip() for line in out.splitlines() if pattern.match(line.strip())]
-    if code not in (0, 5) and not ids:  # 5 = pytest "no tests collected"
-        return []
-    return ids
+    return [line.strip() for line in out.splitlines() if pattern.match(line.strip())]
 
 
 def _step(command: str, cwd: Path, timeout_s: int) -> dict:
@@ -110,7 +113,7 @@ def _step(command: str, cwd: Path, timeout_s: int) -> dict:
     return {"ran": True, "passed": code == 0, "exit": code, "tail": out[-1000:] if code else ""}
 
 
-def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict) -> dict:
+def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
     commands = cfg["commands"]
     max_per_ac = int(cfg.get("tests", {}).get("max_per_ac", 3))
     timeout_s = int(cfg.get("gates", {}).get("cmd_timeout_s", DEFAULT_TIMEOUT_S))
@@ -123,10 +126,15 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict) -> d
     existing_tests_touched = any(s in ("M", "D", "R") for s, _ in changed_tests)
 
     with worktree(repo, base) as base_wt, worktree(repo, head) as head_wt:
-        base_ids = collect_ids(commands["collect"], commands["collect_regex"], base_wt, timeout_s)
-        head_ids = collect_ids(commands["collect"], commands["collect_regex"], head_wt, timeout_s)
-        new_ids = [i for i in head_ids if i not in set(base_ids)]
-        removed_ids = [i for i in base_ids if i not in set(head_ids)]
+        base_ids = collect_ids(
+            commands["collect"], commands["collect_regex"], base_wt, timeout_s, f"base {base[:10]}"
+        )
+        head_ids = collect_ids(
+            commands["collect"], commands["collect_regex"], head_wt, timeout_s, f"head {head[:10]}"
+        )
+        base_set, head_set = set(base_ids), set(head_ids)
+        new_ids = [i for i in head_ids if i not in base_set]
+        removed_ids = [i for i in base_ids if i not in head_set]
 
         # FAIL_TO_PASS: base + the test files that changed in head, nothing else.
         for status, path in changed_tests:
@@ -151,15 +159,20 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict) -> d
         pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
 
     valid_set = set(valid)
-    missing_acs, over_budget, mapped = [], [], set()
+    if not acs:
+        raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
+    mapping: dict[str, list[str]] = {}
     for entry in implement.get("ac_tests", []):
-        ids = entry.get("test_ids", [])
-        mapped.update(ids)
-        good = [t for t in ids if t in valid_set]
+        mapping.setdefault(entry["ac"], []).extend(entry.get("test_ids", []))
+    mapped = {t for ids in mapping.values() for t in ids}
+    missing_acs, over_budget = [], []
+    for ac in acs:  # the criteria come from triage, not from the implementer's own list
+        good = [t for t in mapping.get(ac, []) if t in valid_set]
         if not good:
-            missing_acs.append(entry["ac"])
+            missing_acs.append(ac)
         if len(good) > max_per_ac:
-            over_budget.append({"ac": entry["ac"], "valid_tests": len(good), "max": max_per_ac})
+            over_budget.append({"ac": ac, "valid_tests": len(good), "max": max_per_ac})
+    unknown_acs = [ac for ac in mapping if ac not in set(acs)]
     extra = {e["id"] for e in implement.get("extra_tests", [])}
     unmapped = [t for t in new_ids if t not in mapped and t not in extra]
 
@@ -175,6 +188,8 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict) -> d
         "head": head,
         "passed": passed,
         "existing_tests_touched": existing_tests_touched,
+        "deleted_test_files": [p for s, p in changed_tests if s == "D"],
+        "unknown_acs": unknown_acs,
         "base_ids": len(base_ids),
         "head_ids": len(head_ids),
         "new_ids": new_ids,
@@ -200,12 +215,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base", required=True)
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--implement", required=True)
+    ap.add_argument("--acs", required=True, help="readiness.json from triage (source of truth)")
     ap.add_argument("--report")
     args = ap.parse_args(argv)
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
         implement = json.loads(Path(args.implement).read_text())
-        report = run_gates(cfg, Path(args.repo), args.base, args.head, implement)
+        readiness = json.loads(Path(args.acs).read_text())
+        acs = [c["id"] for c in readiness["acceptance_criteria"]]
+        report = run_gates(cfg, Path(args.repo), args.base, args.head, implement, acs)
     except (HarnessError, OSError, KeyError, ValueError) as exc:
         print(f"harness.gates error: {exc}", file=sys.stderr)
         return 2
