@@ -224,14 +224,6 @@ def test_idle_when_no_ready_card(world):
     assert r.run_once() == "idle"
 
 
-def test_budget_cap_blocks(world):
-    kit, repo, run, cfg = world
-    cfg["review"]["max_usd_per_card"] = 0.01
-    r, k, _ = runner((kit, repo, run, cfg), [FINDING])
-    assert r.run_once() == "failed t_9"
-    assert "budget" in k.calls[-1][-1]
-
-
 # ---- review fixes: untrusted model output, retries, advancing main ----
 
 
@@ -342,10 +334,31 @@ def test_main_checked_out_is_refused(world):
     assert "checked out" in k.calls[-1][-1]
 
 
-def test_budget_checked_before_the_call_that_would_overshoot(world):
+def test_budget_cap_degrades_instead_of_failing(world):
     kit, repo, run, cfg = world
     cfg["review"]["max_usd_per_card"] = 0.5
-    cfg["claude"] = {"max_usd_per_call": 0.75}
-    r, k, _ = runner((kit, repo, run, cfg), [FINDING])
-    assert r.run_once() == "failed t_9"
-    assert "would be exceeded" in k.calls[-1][-1]
+    cfg["claude"] = {"max_usd_per_call": 0.75}  # the first call would already exceed the cap
+    r, k, run = runner((kit, repo, run, cfg), [FINDING])
+    assert r.run_once() == "completed t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["skipped_budget"] == ["F1"] and report["decision"]["notes"] == ["F1"]
+    assert report["cost_usd"] == 0
+    assert "1 skipped for budget" in k.calls[-1][k.calls[-1].index("--summary") + 1]
+
+
+def test_budget_runs_out_midway_without_failing_the_card(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["max_usd_per_card"] = 0.45
+    cfg["claude"] = {"max_usd_per_call": 0.4}
+    f2 = {**FINDING, "id": "F2", "line": 4}
+    r, k, run = runner((kit, repo, run, cfg), [FINDING, f2])
+    assert r.run_once() in ("blocked t_9", "completed t_9")  # never "failed"
+    report = json.loads((run / "review.json").read_text())
+    assert any(p["note"] == "budget" for p in report["proofs"])
+
+
+def test_finished_but_blocked_review_can_be_retried_after_unblock(world):
+    r, k, _ = runner(world, [FINDING])
+    assert r.run_once() == "blocked t_9"
+    r2, k2, _ = runner(world, [FINDING])
+    assert r2.run_once() == "blocked t_9"  # reviewed again, not "gave up"

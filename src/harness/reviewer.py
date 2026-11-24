@@ -34,6 +34,10 @@ Find = Callable[[str], str]
 Claude = Callable[[str, dict, Path | None, list[str] | None], tuple[dict, float]]
 
 
+class BudgetError(HarnessError):
+    """The next paid call would push the card over its spending cap."""
+
+
 # ---------- small helpers ----------
 
 
@@ -272,7 +276,7 @@ class Runner:
         cap = float(self.cfg.get("review", {}).get("max_usd_per_card", 3.0))
         per_call = float(self.cfg.get("claude", {}).get("max_usd_per_call", 0.75))
         if self.cost + per_call > cap:
-            raise HarnessError(
+            raise BudgetError(
                 f"review budget of ${cap:.2f} per card would be exceeded (spent ${self.cost:.2f})"
             )
         result, cost = self.claude(prompt, schema, cwd, tools)
@@ -361,21 +365,29 @@ class Runner:
         kept, dropped = filter_findings(
             found["findings"], self.cfg, changed_lines(self.repo, base, self.head)
         )
-        refutations = {f["id"]: self.refute(f, criteria) for f in kept}
-        proofs = {}
+        refutations, proofs, skipped = {}, {}, []
         for f in kept:
-            if (
-                f["severity"] in ("critical", "high")
-                and refutations[f["id"]]["verdict"] != "refuted"
-            ):
-                proofs[f["id"]] = self.prove(f)
-        decision = decide(kept, refutations, proofs, self.cfg)
+            try:
+                refutations[f["id"]] = self.refute(f, criteria)
+            except BudgetError:
+                skipped.append(f["id"])  # degrade: no more paid calls for this finding
+        for f in kept:
+            r = refutations.get(f["id"])
+            if r and f["severity"] in ("critical", "high") and r["verdict"] != "refuted":
+                try:
+                    proofs[f["id"]] = self.prove(f)
+                except BudgetError:
+                    proofs[f["id"]] = {"finding_id": f["id"], "proven": None, "note": "budget"}
+        kept_ok = [f for f in kept if f["id"] not in skipped]
+        decision = decide(kept_ok, refutations, proofs, self.cfg)
+        decision["notes"] += skipped
         report = {
             "findings": kept,
             "dropped": dropped,
             "refutations": list(refutations.values()),
             "proofs": list(proofs.values()),
             "decision": decision,
+            "skipped_budget": skipped,
             "cost_usd": round(self.cost, 4),
         }
         for name in ("findings", "refutations", "proofs"):
@@ -431,10 +443,14 @@ class Runner:
             self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
             return f"failed {cid}"
         stop.set()
+        seen = attempts(self.kit)
+        seen.pop(cid, None)  # a finished review is not a failed attempt
+        save_attempts(self.kit, seen)
         d = report["decision"]
         summary = (
             f"{key}: {len(d['blocking'])} proven, {len(d['blocking_unproven'])} blocking-unproven, "
-            f"{len(d['notes'])} notes; ${report['cost_usd']}"
+            f"{len(d['notes'])} notes, {len(report['skipped_budget'])} skipped for budget; "
+            f"${report['cost_usd']}"
         )
         if d["blocking"] or d["blocking_unproven"]:
             self.kanban(["block", cid, "--kind", "needs_input", summary + " (see review.json)"])
@@ -447,9 +463,6 @@ class Runner:
             )
             return f"blocked {cid}"
         self.kanban(["complete", cid, "--summary", summary, "--metadata", json.dumps(report)])
-        seen = attempts(self.kit)
-        seen.pop(cid, None)
-        save_attempts(self.kit, seen)
         return f"completed {cid}"
 
 
