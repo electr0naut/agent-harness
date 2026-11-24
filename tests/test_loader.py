@@ -104,3 +104,16 @@ def test_planner_and_implementer_cards_demand_full_node_ids(tmp_path):
     for stage in ("planner", "implementer"):
         body = (tmp_path / "work" / "cards" / "PRC-1" / f"{stage}.md").read_text()
         assert "full pytest node id" in body and "never a bare" in body
+
+
+def test_notify_subscribes_every_stage_card_passively(tmp_path):
+    k = FakeKanban()
+    cards = load([ticket("PRC-1", 1)], k, Path("/repo"), kit=tmp_path, notify_chat="-100123")
+    subs = [c for c in k.calls if c[0] == "notify-subscribe"]
+    assert [c[1] for c in subs] == [cards["PRC-1"][s] for s in STAGES]
+    for c in subs:
+        assert c[c.index("--delivery-mode") + 1] == "notify"  # never notify+wake: no model turn
+        assert c[c.index("--chat-type") + 1] == "group"
+    k2 = FakeKanban()
+    load([ticket("PRC-1", 1)], k2, Path("/repo"), kit=tmp_path / "b")
+    assert not [c for c in k2.calls if c[0] == "notify-subscribe"]

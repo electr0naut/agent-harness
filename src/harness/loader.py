@@ -143,7 +143,12 @@ def create_card(kanban: Kanban, title: str, body_file: Path, key: str, **opts) -
 
 
 def load(
-    tickets: list[Ticket], kanban: Kanban, repo: Path, kit: Path = KIT, dry_run: bool = False
+    tickets: list[Ticket],
+    kanban: Kanban,
+    repo: Path,
+    kit: Path = KIT,
+    dry_run: bool = False,
+    notify_chat: str | None = None,
 ) -> dict[str, dict[str, str]]:
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}."""
     cards: dict[str, dict[str, str]] = {}
@@ -177,8 +182,29 @@ def load(
                 workspace=f"dir:{repo}",
             )
             prev = ids[stage]
+            if notify_chat:  # Hermes's own notifier: passive message, no model call, no wake
+                kanban(notify_args(ids[stage], notify_chat))
         cards[t.key] = ids
     return cards
+
+
+def notify_args(card_id: str, chat_id: str) -> list[str]:
+    chat_type = "group" if chat_id.startswith("-") else "dm"
+    return ["notify-subscribe", card_id, "--platform", "telegram", "--chat-id", chat_id,
+            "--chat-type", chat_type, "--delivery-mode", "notify"]  # fmt: skip
+
+
+def telegram_home_chat() -> str:
+    """The Telegram home channel id from the container's .env (read, never printed)."""
+    p = subprocess.run(
+        ["docker", "exec", "-u", "hermes", "hermes", "sh", "-c",
+         "grep -m1 '^TELEGRAM_HOME_CHANNEL=' /opt/data/.env | cut -d= -f2-"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    chat = p.stdout.strip().strip("'\"")
+    if not chat:
+        raise HarnessError("TELEGRAM_HOME_CHANNEL is not set in the container .env")
+    return chat
 
 
 def hermes_kanban(args: list[str]) -> str:
@@ -200,10 +226,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("tickets", nargs="+", help="ticket files, e.g. eval/fixture/tickets/PRC-1.md")
     ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--notify-telegram",
+        action="store_true",
+        help="subscribe every stage card to the Telegram home channel (passive pings)",
+    )
     args = ap.parse_args(argv)
     try:
         tickets = [parse_ticket(Path(p)) for p in args.tickets]
-        cards = load(tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run)
+        chat = telegram_home_chat() if args.notify_telegram and not args.dry_run else None
+        cards = load(
+            tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run, notify_chat=chat
+        )
     except (HarnessError, OSError) as exc:
         print(f"harness.loader error: {exc}", file=sys.stderr)
         return 2

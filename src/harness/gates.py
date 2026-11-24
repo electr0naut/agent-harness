@@ -113,6 +113,18 @@ def _step(command: str, cwd: Path, timeout_s: int) -> dict:
     return {"ran": True, "passed": code == 0, "exit": code, "tail": out[-1000:] if code else ""}
 
 
+def resolve_id(raw: str, ids: list[str]) -> str | None:
+    """Full collected id for `raw`, or None. A short form (bare test name, or `file::name` missing
+    its directory) resolves only when exactly one collected id matches; otherwise it stays strict."""  # noqa: E501
+    if raw in ids:
+        return raw
+    if "::" not in raw:
+        hits = [i for i in ids if i.rsplit("::", 1)[-1] == raw]
+    else:
+        hits = [i for i in ids if i.endswith("/" + raw)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
     if not acs:
         raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
@@ -161,9 +173,17 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs:
         pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
 
     valid_set = set(valid)
+    resolved_ids: dict[str, str] = {}
+
+    def fix(raw: str) -> str:
+        full = resolve_id(raw, head_ids)
+        if full is not None and full != raw:
+            resolved_ids[raw] = full
+        return full if full is not None else raw
+
     mapping: dict[str, list[str]] = {}
     for entry in implement.get("ac_tests", []):
-        mapping.setdefault(entry["ac"], []).extend(entry.get("test_ids", []))
+        mapping.setdefault(entry["ac"], []).extend(fix(t) for t in entry.get("test_ids", []))
     mapped = {t for ids in mapping.values() for t in ids}
     missing_acs, over_budget = [], []
     for ac in acs:  # the criteria come from triage, not from the implementer's own list
@@ -173,7 +193,7 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs:
         if len(good) > max_per_ac:
             over_budget.append({"ac": ac, "valid_tests": len(good), "max": max_per_ac})
     unknown_acs = [ac for ac in mapping if ac not in set(acs)]
-    extra = {e["id"] for e in implement.get("extra_tests", [])}
+    extra = {fix(e["id"]) for e in implement.get("extra_tests", [])}
     unmapped = [t for t in new_ids if t not in mapped and t not in extra]
 
     passed = (
@@ -200,6 +220,7 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs:
         "missing_acs": missing_acs,
         "over_budget": over_budget,
         "unmapped": unmapped,
+        "resolved_ids": resolved_ids,
         "lint": lint,
         "typecheck": typecheck,
         "pass_to_pass": pass_to_pass,

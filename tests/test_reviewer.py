@@ -334,16 +334,56 @@ def test_main_checked_out_is_refused(world):
     assert "checked out" in k.calls[-1][-1]
 
 
-def test_budget_cap_degrades_instead_of_failing(world):
+def test_budget_skipped_high_finding_blocks_and_main_stays(world):
     kit, repo, run, cfg = world
+    before = git(repo, "rev-parse", "main")
     cfg["review"]["max_usd_per_card"] = 0.5
     cfg["claude"] = {"max_usd_per_call": 0.75}  # the first call would already exceed the cap
     r, k, run = runner((kit, repo, run, cfg), [FINDING])
+    assert r.run_once() == "blocked t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["skipped_budget"] == ["F1"]
+    assert report["decision"]["blocking_unproven"] == ["F1"] and report["decision"]["notes"] == []
+    assert git(repo, "rev-parse", "main") == before
+
+
+def test_budget_skipped_medium_finding_is_a_note_and_card_completes(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["max_usd_per_card"] = 0.5
+    cfg["claude"] = {"max_usd_per_call": 0.75}
+    medium = {**FINDING, "severity": "medium"}
+    r, k, run = runner((kit, repo, run, cfg), [medium])
     assert r.run_once() == "completed t_9"
     report = json.loads((run / "review.json").read_text())
-    assert report["skipped_budget"] == ["F1"] and report["decision"]["notes"] == ["F1"]
-    assert report["cost_usd"] == 0
+    assert report["decision"]["notes"] == ["F1"] and report["decision"]["blocking_unproven"] == []
     assert "1 skipped for budget" in k.calls[-1][k.calls[-1].index("--summary") + 1]
+
+
+def test_variant_branch_never_moves_main(world):
+    kit, repo, run, cfg = world
+    git(repo, "branch", "variant/X1", "harness/PRC-1")
+    (run / "branch.txt").write_text("variant/X1\n")
+    before = git(repo, "rev-parse", "main")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "completed t_9"
+    assert git(repo, "rev-parse", "main") == before
+
+
+def test_variant_card_title_and_repo_override(world, tmp_path):
+    kit, repo, run, cfg = world
+    other = tmp_path / "other"
+    shutil.copytree(repo, other)
+    var_run = kit / "work" / "runs" / "VAR-B1"
+    var_run.mkdir(parents=True)
+    for n in ("base.txt", "readiness.json"):
+        shutil.copy(run / n, var_run / n)
+    git(other, "branch", "variant/B1", "harness/PRC-1")
+    (var_run / "branch.txt").write_text("variant/B1\n")
+    (var_run / "repo.txt").write_text(str(other))
+    k = FakeKanban([{"id": "t_5", "title": "VAR-B1 · reviewer"}])
+    r = Runner(cfg, k, lambda p: json.dumps({"findings": []}), fake_claude(), repo, kit)
+    assert r.run_once() == "completed t_5"
+    assert r.repo == other and (var_run / "review.json").exists()
 
 
 def test_budget_runs_out_midway_without_failing_the_card(world):

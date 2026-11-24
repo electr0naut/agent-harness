@@ -266,7 +266,7 @@ class Runner:
         self, cfg: dict, kanban: Kanban, find: Find, claude: Claude, repo: Path, kit: Path = KIT
     ):
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
-        self.repo, self.kit = repo, kit
+        self.repo, self.default_repo, self.kit = repo, repo, kit
         self.cost = 0.0
 
     # --- claude steps ---
@@ -351,7 +351,10 @@ class Runner:
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
         base = (run_dir / "base.txt").read_text().strip()
-        self.head = f"harness/{key}"
+        branch_file = run_dir / "branch.txt"  # review variants name their own branch
+        self.head = branch_file.read_text().strip() if branch_file.exists() else f"harness/{key}"
+        repo_file = run_dir / "repo.txt"
+        self.repo = Path(repo_file.read_text().strip()) if repo_file.exists() else self.default_repo
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         diff = _git(self.repo, "diff", "-U5", base, self.head)[:60000]
@@ -380,7 +383,12 @@ class Runner:
                     proofs[f["id"]] = {"finding_id": f["id"], "proven": None, "note": "budget"}
         kept_ok = [f for f in kept if f["id"] not in skipped]
         decision = decide(kept_ok, refutations, proofs, self.cfg)
-        decision["notes"] += skipped
+        by_id = {f["id"]: f for f in kept}
+        for fid in skipped:  # budget degradation never approves a serious finding unreviewed
+            if by_id[fid]["severity"] in ("critical", "high"):
+                decision["blocking_unproven"].append(fid)
+            else:
+                decision["notes"].append(fid)
         report = {
             "findings": kept,
             "dropped": dropped,
@@ -402,7 +410,7 @@ class Runner:
         if not cards:
             return "idle"
         card = cards[0]
-        m = re.match(r"([A-Z][A-Z0-9]*-\d+) ", card["title"])
+        m = re.match(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ", card["title"])
         if not m:
             raise HarnessError(f"cannot read the ticket key from card title {card['title']!r}")
         key, cid = m.group(1), card["id"]
@@ -456,7 +464,8 @@ class Runner:
             self.kanban(["block", cid, "--kind", "needs_input", summary + " (see review.json)"])
             return f"blocked {cid}"
         try:
-            advance_main(self.repo, key)
+            if self.head.startswith("harness/"):  # only pipeline branches may move main
+                advance_main(self.repo, key)
         except HarnessError as exc:
             self.kanban(
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]

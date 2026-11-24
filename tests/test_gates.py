@@ -276,3 +276,49 @@ def test_cli_exits_2_on_collection_error_and_missing_acs_flag(repo, tmp_path, cf
     with pytest.raises(SystemExit) as exc:
         gates_main([*base_args, "--implement", str(imp)])
     assert exc.value.code == 2
+
+
+def test_bare_test_name_resolves_when_it_matches_exactly_one_test(repo, cfg):
+    r, base = repo
+    head = commit(
+        r,
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            "tests/test_sub.py": "from calc import sub\n\ndef test_sub():\n    assert sub(3, 1) == 2\n",  # noqa: E501
+        },
+        "head",
+    )
+    rep = run_gates(cfg, r, base, head, impl(("AC1", ["test_sub"])))
+    assert rep["resolved_ids"] == {"test_sub": "tests/test_sub.py::test_sub"}
+    assert rep["missing_acs"] == [] and rep["unmapped"] == [] and rep["passed"] is True
+
+
+def test_partial_file_form_resolves_too(repo, cfg):
+    r, base = repo
+    head = commit(
+        r,
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            "tests/test_sub.py": "from calc import sub\n\ndef test_sub():\n    assert sub(3, 1) == 2\n",  # noqa: E501
+        },
+        "head",
+    )
+    rep = run_gates(cfg, r, base, head, impl(("AC1", ["test_sub.py::test_sub"])))
+    assert rep["resolved_ids"] == {"test_sub.py::test_sub": "tests/test_sub.py::test_sub"}
+    assert rep["passed"] is True
+
+
+def test_ambiguous_or_unknown_short_names_stay_strict(repo, cfg):
+    r, base = repo
+    head = commit(
+        r,
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n",
+            "tests/test_a.py": "from calc import sub\n\ndef test_same():\n    assert sub(3, 1) == 2\n",  # noqa: E501
+            "tests/test_b.py": "from calc import sub\n\ndef test_same():\n    assert sub(4, 1) == 3\n",  # noqa: E501
+        },
+        "head",
+    )
+    rep = run_gates(cfg, r, base, head, impl(("AC1", ["test_same"]), ("AC2", ["test_nope"])))
+    assert rep["resolved_ids"] == {}
+    assert rep["missing_acs"] == ["AC1", "AC2"] and rep["passed"] is False
