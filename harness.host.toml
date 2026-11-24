@@ -58,6 +58,8 @@ min_confidence = 50
 max_fix_loops = 2
 line_tolerance = 3
 other_lab_cmd = ""
+# The proving test runs inside the container as `hermes`, never on the host.
+prove_cmd = "docker exec --user hermes --workdir {cwd} hermes /srv/lab/agent-harness/.venv-container/bin/python -m pytest -q {{id}} --junitxml={xml}"
 
 [budget]
 ticket_max_usd = 8.0

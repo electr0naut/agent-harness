@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import HarnessError
+from harness import HarnessError, reviewer
 from harness.reviewer import (
     Runner,
     changed_lines,
@@ -371,7 +371,7 @@ def test_variant_branch_never_moves_main(world):
 
 def test_variant_card_title_and_repo_override(world, tmp_path):
     kit, repo, run, cfg = world
-    other = tmp_path / "other"
+    other = kit / "work" / "variant-repo"
     shutil.copytree(repo, other)
     var_run = kit / "work" / "runs" / "VAR-B1"
     var_run.mkdir(parents=True)
@@ -402,3 +402,51 @@ def test_finished_but_blocked_review_can_be_retried_after_unblock(world):
     assert r.run_once() == "blocked t_9"
     r2, k2, _ = runner(world, [FINDING])
     assert r2.run_once() == "blocked t_9"  # reviewed again, not "gave up"
+
+
+def test_hostile_repo_txt_blocks_without_running_git(world, monkeypatch):
+    kit, repo, run, cfg = world
+    (run / "repo.txt").write_text("/home/ubay\n")
+    calls = []
+    monkeypatch.setattr(reviewer, "_git", lambda *a: calls.append(a) or "")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert calls == []
+    block = [c for c in k.calls if c[0] == "block"][0]
+    assert "needs_input" in block and "repo.txt" in block[-1]
+
+
+@pytest.mark.parametrize("bad", ["main", "../x", "harness/../x", "-D", "harness/prc-1", ""])
+def test_hostile_branch_txt_blocks(world, bad):
+    kit, repo, run, cfg = world
+    (run / "branch.txt").write_text(bad + "\n")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "branch.txt" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+@pytest.mark.parametrize("bad", ["HEAD", "abc123", "--output=x", "0" * 40])
+def test_hostile_base_txt_blocks(world, bad):
+    kit, repo, run, cfg = world
+    (run / "base.txt").write_text(bad + "\n")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "base.txt" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def test_prove_uses_the_configured_container_command_and_no_bash(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["prove_cmd"] = PY + " -m pytest -q {{id}} --junitxml={xml}"
+    seen = {}
+    inner = fake_claude()
+
+    def spy(prompt, schema, cwd, tools):
+        if "refutations" not in schema["properties"]:
+            seen["tools"] = tools
+        return inner(prompt, schema, cwd, tools)
+
+    r, k, _ = runner(world, [], claude=spy)
+    r.head = "harness/PRC-1"
+    assert r.prove(FINDING)["proven"] is True
+    assert seen["tools"] == ["Read", "Write", "Edit"]
+    assert r.proof_command(Path("/w"), Path("/x.xml")).endswith("--junitxml=/x.xml")

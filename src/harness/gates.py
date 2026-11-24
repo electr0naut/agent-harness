@@ -43,9 +43,11 @@ def _git(repo: Path, *args: str) -> str:
 
 
 @contextmanager
-def worktree(repo: Path, sha: str) -> Iterator[Path]:
-    """A detached worktree of `sha`, removed on exit."""
-    root = Path(tempfile.mkdtemp(prefix="harness-wt-"))
+def worktree(repo: Path, sha: str, parent: Path | None = None) -> Iterator[Path]:
+    """A detached worktree of `sha`, removed on exit. `parent` makes it visible to the container."""
+    if parent is not None:
+        parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="harness-wt-", dir=parent))
     path = root / "wt"
     _git(repo, "worktree", "add", "--detach", str(path), sha)
     try:

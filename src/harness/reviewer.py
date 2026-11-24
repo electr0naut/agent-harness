@@ -13,7 +13,6 @@ import fcntl
 import fnmatch
 import json
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -32,6 +31,10 @@ SCHEMA_DIR = KIT / "schemas"
 Kanban = Callable[[list[str]], str]
 Find = Callable[[str], str]
 Claude = Callable[[str, dict, Path | None, list[str] | None], tuple[dict, float]]
+
+
+class RunFileError(HarnessError):
+    """A run-folder file (written by a container worker) is not trusted: a human must look."""
 
 
 class BudgetError(HarnessError):
@@ -123,6 +126,41 @@ def validate(value, schema: dict, path: str = "$") -> None:
     if t == "array":
         for i, item in enumerate(value):
             validate(item, schema.get("items", {}), f"{path}[{i}]")
+
+
+_BRANCH = re.compile(r"(harness|variant)/[A-Z0-9-]+")
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def read_run_files(run_dir: Path, key: str, kit: Path, default_repo: Path) -> tuple[Path, str, str]:
+    """(repo, head branch, base sha) from files a container worker could have written.
+
+    Nothing from them reaches git or the filesystem until it passes these checks.
+    """
+    allowed = {(kit / "work" / n).resolve() for n in ("fixture-repo", "variant-repo")}
+    allowed.add(default_repo.resolve())
+    repo = default_repo
+    repo_file = run_dir / "repo.txt"
+    if repo_file.exists():
+        raw = repo_file.read_text().strip()
+        if not raw or Path(raw).resolve() not in allowed:
+            raise RunFileError("repo.txt does not name an allowed repository")
+        repo = Path(raw).resolve()
+    branch_file = run_dir / "branch.txt"
+    head = branch_file.read_text().strip() if branch_file.exists() else f"harness/{key}"
+    if not _BRANCH.fullmatch(head):
+        raise RunFileError("branch.txt is not a harness/ or variant/ branch name")
+    base = (run_dir / "base.txt").read_text().strip()
+    if not _SHA.fullmatch(base):
+        raise RunFileError("base.txt is not a 40-character commit sha")
+    check = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    if check.returncode != 0:
+        raise RunFileError("base.txt names a commit that is not in the repository")
+    return repo, head, base
 
 
 def load_schema(name: str, kit: Path = KIT) -> dict:
@@ -304,6 +342,14 @@ class Runner:
             "counter_evidence": "",
         }
 
+    def proof_command(self, cwd: Path, xml: Path) -> str:
+        """The proving test runs inside the container (as `hermes`), never on the host."""
+        review = self.cfg.get("review", {})
+        template = review.get("prove_cmd")
+        if template:
+            return template.format(cwd=cwd, xml=xml)
+        return f"{self.cfg['commands']['test_one']} --junitxml={xml}"  # tests only
+
     def prove(self, f: dict) -> dict:
         """Write a failing test in a scratch worktree, then re-run it in a clean one.
 
@@ -311,19 +357,18 @@ class Runner:
         worktrees and match the test globs; the outcome must be a real assertion failure.
         """
         schema = load_schema("proof", self.kit)
-        test_one = self.cfg["commands"]["test_one"]
         globs = self.cfg["commands"].get("test_globs", ["tests/*"])
-        py = shlex.split(test_one)[0]
-        tools = ["Read", "Write", "Edit", f"Bash({py} -m pytest *)"]
+        tools = ["Read", "Write", "Edit"]  # no Bash: the test runs later, in the container
+        prove_dir = self.kit / "work" / "prove"
         timeout = int(self.cfg.get("gates", {}).get("cmd_timeout_s", 600))
 
         def none(res: dict, why: str) -> dict:
             return {"finding_id": f["id"], "proven": None, "note": why, **res}
 
-        with worktree(self.repo, self.head) as scratch:
+        with worktree(self.repo, self.head, prove_dir) as scratch:
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
-                f"test style. Run only that test with `{test_one}`. If it passes, do not weaken it. "  # noqa: E501
+                "test style, in one new file under tests/. You cannot run it; it will be run for you. "  # noqa: E501
                 f"Finding: {json.dumps(f)}"
             )
             res = self._claude(prompt, schema, scratch, tools)
@@ -333,16 +378,16 @@ class Runner:
             tid, tfile = res["test_id"], res["test_file"]
             if tid.startswith("-") or tid.split("::")[0] != tfile:
                 return none(res, "test_id does not belong to test_file")
-            with worktree(self.repo, self.head) as clean:
+            with worktree(self.repo, self.head, prove_dir) as clean:
                 src = safe_rel_path(scratch, tfile, globs)
                 dest = safe_rel_path(clean, tfile, globs)
                 if src is None or dest is None or not src.is_file():
                     return none(res, "test_file is outside the worktree or not a test path")
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dest)
-                xml = Path(tempfile.mkdtemp(prefix="harness-junit-")) / "r.xml"
+                xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
                 try:
-                    run_cmd(f"{test_one} --junitxml={xml}", clean, timeout, {"id": tid})
+                    run_cmd(self.proof_command(clean, xml), clean, timeout, {"id": tid})
                     proven, why = proof_outcome(xml, f["failure"])
                 finally:
                     shutil.rmtree(xml.parent, ignore_errors=True)
@@ -350,11 +395,7 @@ class Runner:
 
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
-        base = (run_dir / "base.txt").read_text().strip()
-        branch_file = run_dir / "branch.txt"  # review variants name their own branch
-        self.head = branch_file.read_text().strip() if branch_file.exists() else f"harness/{key}"
-        repo_file = run_dir / "repo.txt"
-        self.repo = Path(repo_file.read_text().strip()) if repo_file.exists() else self.default_repo
+        self.repo, self.head, base = read_run_files(run_dir, key, self.kit, self.default_repo)
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         diff = _git(self.repo, "diff", "-U5", base, self.head)[:60000]
@@ -446,6 +487,10 @@ class Runner:
         threading.Thread(target=beat, daemon=True).start()
         try:
             report = self.review(key, self.kit / "work" / "runs" / key)
+        except RunFileError as exc:
+            stop.set()
+            self.kanban(["block", cid, "--kind", "needs_input", f"reviewer runner: {exc}"])
+            return f"blocked {cid}"
         except (HarnessError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
             stop.set()
             self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
