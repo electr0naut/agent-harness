@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "properties": {
+    "ready": {"type": "boolean"},
+    "acceptance_criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "text": {"type": "string"}},
+        "required": ["id", "text"],
+        "additionalProperties": false
+      }
+    },
+    "missing": {"type": "array", "items": {"type": "string"}},
+    "questions_for_author": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["ready", "acceptance_criteria", "missing", "questions_for_author"],
+  "additionalProperties": false
+}

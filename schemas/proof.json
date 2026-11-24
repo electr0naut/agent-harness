@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "finding_id": {"type": "string"},
+    "test_id": {"type": "string"},
+    "test_file": {"type": "string"},
+    "could_not_prove_because": {"type": "string"}
+  },
+  "required": ["finding_id", "test_id", "test_file", "could_not_prove_because"],
+  "additionalProperties": false
+}

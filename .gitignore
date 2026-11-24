@@ -1,0 +1,9 @@
+.venv*
+work/
+__pycache__/
+.harness/
+*.log
+.env
+*.pyc
+.pytest_cache/
+.ruff_cache/

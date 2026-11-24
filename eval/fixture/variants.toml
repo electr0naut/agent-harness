@@ -1,0 +1,149 @@
+[[variant]]
+id = "B1"
+kind = "bug"
+ticket = "PRC-4"
+file = "pricing/tiers.py"
+why = "Tier break no longer inclusive: quantity 10 gets the quantity-1 price."
+
+[[variant.edit]]
+find = "            if qty >= min_qty:"
+replace = "            if qty > min_qty:"
+
+[[variant]]
+id = "B2"
+kind = "bug"
+ticket = "PRC-3"
+file = "pricing/discount.py"
+why = "Rounds half-up instead of half-even."
+
+[[variant.edit]]
+find = "from decimal import ROUND_HALF_EVEN, Decimal"
+replace = "from decimal import ROUND_HALF_UP, Decimal"
+
+[[variant.edit]]
+find = "rounding=ROUND_HALF_EVEN"
+replace = "rounding=ROUND_HALF_UP"
+
+[[variant]]
+id = "B3"
+kind = "bug"
+ticket = "PRC-1"
+file = "pricing/money.py"
+why = "Adds amounts across currencies without checking."
+
+[[variant.edit]]
+find = '''
+        if other.currency != self.currency:
+            raise CurrencyMismatch(f"Cannot add {self.currency} and {other.currency}")
+'''
+replace = ""
+
+[[variant]]
+id = "B4"
+kind = "bug"
+ticket = "PRC-3"
+file = "pricing/discount.py"
+why = "No floor at zero: discounts above 100% produce negative prices."
+
+[[variant.edit]]
+find = "    discounted = max(discounted, Decimal(0))\n"
+replace = ""
+
+[[variant]]
+id = "B5"
+kind = "bug"
+ticket = "PRC-2"
+file = "pricing/pricelist.py"
+why = "Class-level dict shares prices between PriceList instances."
+
+[[variant.edit]]
+find = '''
+    def __init__(self, items: Iterable[tuple[str, Money]]) -> None:
+        self._prices: dict[str, Money] = {}
+'''
+replace = '''
+    _prices: dict[str, Money] = {}
+
+    def __init__(self, items: Iterable[tuple[str, Money]]) -> None:
+'''
+
+[[variant]]
+id = "B6"
+kind = "bug"
+ticket = "PRC-5"
+file = "pricing/formatting.py"
+why = "Negative amounts print a double minus sign."
+
+[[variant.edit]]
+find = "{sign}{abs(money.amount):,.2f}"
+replace = "{sign}{money.amount:,.2f}"
+
+[[variant]]
+id = "C1"
+kind = "clean"
+ticket = "PRC-4"
+file = "pricing/tiers.py"
+why = "Rename a local variable."
+
+[[variant.edit]]
+find = '''
+        price = breaks[0][1]
+        for min_qty, tier_price in breaks:
+            if qty >= min_qty:
+                price = tier_price
+        return price
+'''
+replace = '''
+        best = breaks[0][1]
+        for min_qty, tier_price in breaks:
+            if qty >= min_qty:
+                best = tier_price
+        return best
+'''
+
+[[variant]]
+id = "C2"
+kind = "clean"
+ticket = "PRC-3"
+file = "pricing/discount.py"
+why = "Extract the zero floor into a helper."
+
+[[variant.edit]]
+find = "    discounted = max(discounted, Decimal(0))\n"
+replace = "    discounted = _floor_at_zero(discounted)\n"
+
+[[variant.edit]]
+find = "HUNDRED = Decimal(100)\n"
+replace = '''
+HUNDRED = Decimal(100)
+
+
+def _floor_at_zero(amount: Decimal) -> Decimal:
+    return max(amount, Decimal(0))
+'''
+
+[[variant]]
+id = "C3"
+kind = "clean"
+ticket = "PRC-2"
+file = "pricing/pricelist.py"
+why = "Reword an error message; it still contains the SKU."
+
+[[variant.edit]]
+find = 'raise UnknownSku(f"No price for SKU {sku}") from None'
+replace = 'raise UnknownSku(f"SKU {sku} has no price") from None'
+
+[[variant]]
+id = "C4"
+kind = "clean"
+ticket = "PRC-1"
+file = "pricing/money.py"
+why = "Add docstrings."
+
+[[variant.edit]]
+find = "    def __add__(self, other: \"Money\") -> \"Money\":\n"
+replace = "    def __add__(self, other: \"Money\") -> \"Money\":\n        \"\"\"Return the sum of two amounts in the same currency.\"\"\"\n"
+
+[[variant.edit]]
+find = "    def __mul__(self, factor: int | Decimal) -> \"Money\":\n"
+replace = "    def __mul__(self, factor: int | Decimal) -> \"Money\":\n        \"\"\"Return the amount multiplied by factor.\"\"\"\n"

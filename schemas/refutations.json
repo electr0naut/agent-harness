@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "properties": {
+    "refutations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "finding_id": {"type": "string"},
+          "verdict": {"type": "string", "enum": ["refuted", "stands", "unsure"]},
+          "reason": {"type": "string"},
+          "counter_evidence": {"type": "string"}
+        },
+        "required": ["finding_id", "verdict", "reason", "counter_evidence"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["refutations"],
+  "additionalProperties": false
+}

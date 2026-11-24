@@ -1,0 +1,39 @@
+{
+  "type": "object",
+  "properties": {
+    "changed_files": {"type": "array", "items": {"type": "string"}},
+    "ac_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "ac": {"type": "string"},
+          "test_ids": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["ac", "test_ids"],
+        "additionalProperties": false
+      }
+    },
+    "extra_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["id", "reason"],
+        "additionalProperties": false
+      }
+    },
+    "modified_existing_tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["id", "reason"],
+        "additionalProperties": false
+      }
+    },
+    "notes": {"type": "string"}
+  },
+  "required": ["changed_files", "ac_tests", "extra_tests", "modified_existing_tests", "notes"],
+  "additionalProperties": false
+}

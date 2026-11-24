@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "deleted": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["id", "reason"],
+        "additionalProperties": false
+      }
+    },
+    "kept_over_budget": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"id": {"type": "string"}, "reason": {"type": "string"}},
+        "required": ["id", "reason"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["deleted", "kept_over_budget"],
+  "additionalProperties": false
+}

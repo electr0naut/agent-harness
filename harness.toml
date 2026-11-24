@@ -1,0 +1,135 @@
+# Points at the eval fixture. Copy and adapt per target repository.
+# Budget values are starting points; calibrate them from M0 and the first eval run.
+
+[project]
+key_prefix = "PRC"
+base_branch = "main"
+repo = "/ledger/fixture-repo"
+tickets_dir = "eval/fixture/tickets"
+work_dir = "/ledger/work"
+ledger = "/ledger/ledger.jsonl"
+
+[claude]
+bin = "claude"
+permission_mode = "acceptEdits"
+stage_timeout_s = 1800
+allowed_tools = [
+  "Bash(python -m pytest *)",
+  "Bash(ruff *)",
+  "Bash(git diff *)",
+  "Bash(git status *)",
+  "Bash(git log *)",
+  "Bash(rg *)",
+  "Bash(grep *)",
+  "Bash(git grep *)",
+  "Bash(ls *)",
+]
+
+[commands]
+lint = "ruff check ."
+typecheck = ""
+test_full = "python -m pytest -q"
+test_affected = ""
+test_one = "python -m pytest -q {id}"
+collect = "python -m pytest --collect-only -q"
+collect_regex = '^\S+::\S+'
+test_globs = ["tests/*"]
+
+[tests]
+max_per_ac = 3
+
+[mutation]
+tool = "builtin-python"
+max_mutants = 20
+max_per_line = 1
+timeout_s = 300
+min_risk = "medium"
+
+[risk]
+high_paths = ["*/auth/*", "*/payments/*", "*/migrations/*", "infra/*"]
+medium_paths = ["pricing/*"]
+medium_diff_lines = 150
+high_diff_lines = 500
+high_labels = ["risk:high"]
+
+[review]
+confidence_block = 80
+min_confidence = 50
+max_fix_loops = 2
+line_tolerance = 3
+other_lab_cmd = ""
+
+[budget]
+ticket_max_usd = 8.0
+eval_max_usd = 40.0
+
+[wiki]
+search_cmd = ""
+update_cmd = ""
+
+[stages.readiness]
+agent = "readiness"
+model = "haiku"
+# A bounce drops the ticket, so a stronger model confirms it before it stands (live-tested).
+model_confirm = "sonnet"
+max_turns = 4
+max_usd = 0.10
+schema = "schemas/readiness.json"
+
+[stages.plan]
+agent = "planner"
+model = "sonnet"
+model_high_risk = "opus"
+max_turns = 30
+max_usd = 1.00
+schema = "schemas/plan.json"
+
+[stages.implement]
+agent = "implementer"
+model = "sonnet"
+max_turns = 80
+max_usd = 3.00
+schema = "schemas/implement.json"
+
+[stages.critic]
+agent = "test-critic"
+model = "haiku"
+max_turns = 15
+max_usd = 0.20
+schema = "schemas/critic.json"
+
+[stages.find]
+agent = "reviewer"
+model = "sonnet"
+max_turns = 25
+max_usd = 1.00
+schema = "schemas/findings.json"
+
+[stages.prove]
+agent = "prover"
+model = "sonnet"
+max_turns = 20
+max_usd = 0.60
+schema = "schemas/proof.json"
+
+[stages.handoff]
+agent = "scribe"
+model = "haiku"
+max_turns = 6
+max_usd = 0.10
+
+[profiles.tiered]
+review_mode = "tiered"
+implement_addendum = ""
+gates_before_review = true
+mutation = true
+test_budget = true
+
+[profiles.baseline]
+review_mode = "rounds"
+review_rounds = ["claude", "other_lab", "claude", "context_free"]
+implement_addendum = "Use strict TDD: write a failing test before every behaviour you add."
+gates_before_review = false
+mutation = false
+test_budget = false
+max_fix_loops = 3

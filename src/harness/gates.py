@@ -1,0 +1,221 @@
+"""M3 deterministic gates (BUILD_SPEC section 5), mutation excluded.
+
+Standard library only. Never pushes, never touches the target repository's working tree:
+all runs happen in temporary git worktrees that are removed afterwards.
+
+Usage:
+    python -m harness.gates --config harness.toml --repo <path> --base <sha> --head <sha> \
+        --implement implement.json [--report gates.json]
+Exit code: 0 when the gates pass, 1 when they fail, 2 on a harness error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import HarnessError
+
+DEFAULT_TIMEOUT_S = 600
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+    )
+    if proc.returncode != 0:
+        raise HarnessError(
+            f"git {' '.join(args)} failed in {repo} with exit {proc.returncode}: "
+            f"{proc.stderr.strip()}"
+        )
+    return proc.stdout
+
+
+@contextmanager
+def worktree(repo: Path, sha: str) -> Iterator[Path]:
+    """A detached worktree of `sha`, removed on exit."""
+    root = Path(tempfile.mkdtemp(prefix="harness-wt-"))
+    path = root / "wt"
+    _git(repo, "worktree", "add", "--detach", str(path), sha)
+    try:
+        yield path
+    finally:
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
+            capture_output=True,
+            check=False,
+        )
+        shutil.rmtree(root, ignore_errors=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "prune"], capture_output=True, check=False
+        )
+
+
+def run_cmd(
+    command: str, cwd: Path, timeout_s: int, substitutions: dict[str, str] | None = None
+) -> tuple[int, str]:
+    """Run `command` (split with shlex, no shell). `{key}` tokens are replaced per whole token."""
+    tokens = shlex.split(command)
+    subs = substitutions or {}
+    argv = [subs.get(t[1:-1], t) if re.fullmatch(r"\{\w+\}", t) else t for t in tokens]
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, timeout=timeout_s, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout_s}s: {command}"
+    except FileNotFoundError as exc:
+        raise HarnessError(f"command not found for {command!r} in {cwd}: {exc}") from exc
+    return proc.returncode, (proc.stdout + proc.stderr)[-4000:]
+
+
+def changed_files(repo: Path, base: str, head: str) -> list[tuple[str, str]]:
+    """(status letter, path-in-head) pairs from `git diff --name-status`."""
+    rows: list[tuple[str, str]] = []
+    for line in _git(repo, "diff", "--name-status", base, head).splitlines():
+        parts = line.split("\t")
+        status = parts[0][0]
+        rows.append((status, parts[-1]))
+    return rows
+
+
+def is_test_file(path: str, globs: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def collect_ids(cmd: str, regex: str, cwd: Path, timeout_s: int) -> list[str]:
+    code, out = run_cmd(cmd, cwd, timeout_s)
+    pattern = re.compile(regex)
+    ids = [line.strip() for line in out.splitlines() if pattern.match(line.strip())]
+    if code not in (0, 5) and not ids:  # 5 = pytest "no tests collected"
+        return []
+    return ids
+
+
+def _step(command: str, cwd: Path, timeout_s: int) -> dict:
+    if not command.strip():
+        return {"ran": False, "passed": True, "exit": None}
+    code, out = run_cmd(command, cwd, timeout_s)
+    return {"ran": True, "passed": code == 0, "exit": code, "tail": out[-1000:] if code else ""}
+
+
+def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict) -> dict:
+    commands = cfg["commands"]
+    max_per_ac = int(cfg.get("tests", {}).get("max_per_ac", 3))
+    timeout_s = int(cfg.get("gates", {}).get("cmd_timeout_s", DEFAULT_TIMEOUT_S))
+    base = _git(repo, "rev-parse", base).strip()
+    head = _git(repo, "rev-parse", head).strip()
+
+    changes = changed_files(repo, base, head)
+    test_globs = commands.get("test_globs", ["tests/*"])
+    changed_tests = [(s, p) for s, p in changes if is_test_file(p, test_globs)]
+    existing_tests_touched = any(s in ("M", "D", "R") for s, _ in changed_tests)
+
+    with worktree(repo, base) as base_wt, worktree(repo, head) as head_wt:
+        base_ids = collect_ids(commands["collect"], commands["collect_regex"], base_wt, timeout_s)
+        head_ids = collect_ids(commands["collect"], commands["collect_regex"], head_wt, timeout_s)
+        new_ids = [i for i in head_ids if i not in set(base_ids)]
+        removed_ids = [i for i in base_ids if i not in set(head_ids)]
+
+        # FAIL_TO_PASS: base + the test files that changed in head, nothing else.
+        for status, path in changed_tests:
+            if status in ("A", "M", "R", "C"):
+                dest = base_wt / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(head_wt / path, dest)
+        passes_on_base, fails_on_head, valid = [], [], []
+        for tid in new_ids:
+            base_pass = run_cmd(commands["test_one"], base_wt, timeout_s, {"id": tid})[0] == 0
+            head_pass = run_cmd(commands["test_one"], head_wt, timeout_s, {"id": tid})[0] == 0
+            if base_pass:
+                passes_on_base.append(tid)
+            if not head_pass:
+                fails_on_head.append(tid)
+            if not base_pass and head_pass:
+                valid.append(tid)
+
+        lint = _step(commands.get("lint", ""), head_wt, timeout_s)
+        typecheck = _step(commands.get("typecheck", ""), head_wt, timeout_s)
+        p2p_cmd = commands.get("test_affected") or commands["test_full"]
+        pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
+
+    valid_set = set(valid)
+    missing_acs, over_budget, mapped = [], [], set()
+    for entry in implement.get("ac_tests", []):
+        ids = entry.get("test_ids", [])
+        mapped.update(ids)
+        good = [t for t in ids if t in valid_set]
+        if not good:
+            missing_acs.append(entry["ac"])
+        if len(good) > max_per_ac:
+            over_budget.append({"ac": entry["ac"], "valid_tests": len(good), "max": max_per_ac})
+    extra = {e["id"] for e in implement.get("extra_tests", [])}
+    unmapped = [t for t in new_ids if t not in mapped and t not in extra]
+
+    passed = (
+        lint["passed"]
+        and typecheck["passed"]
+        and not fails_on_head
+        and not missing_acs
+        and pass_to_pass["passed"]
+    )
+    return {
+        "base": base,
+        "head": head,
+        "passed": passed,
+        "existing_tests_touched": existing_tests_touched,
+        "base_ids": len(base_ids),
+        "head_ids": len(head_ids),
+        "new_ids": new_ids,
+        "removed_ids": removed_ids,
+        "valid_tests": valid,
+        "passes_on_base": passes_on_base,
+        "fails_on_head": fails_on_head,
+        "missing_acs": missing_acs,
+        "over_budget": over_budget,
+        "unmapped": unmapped,
+        "lint": lint,
+        "typecheck": typecheck,
+        "pass_to_pass": pass_to_pass,
+        "critic_needed": bool(passes_on_base or over_budget or unmapped),
+        "mutation": {"skipped": "not built yet (M3 5.1 is out of scope for B0.2)"},
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="harness.gates")
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--implement", required=True)
+    ap.add_argument("--report")
+    args = ap.parse_args(argv)
+    try:
+        cfg = tomllib.loads(Path(args.config).read_text())
+        implement = json.loads(Path(args.implement).read_text())
+        report = run_gates(cfg, Path(args.repo), args.base, args.head, implement)
+    except (HarnessError, OSError, KeyError, ValueError) as exc:
+        print(f"harness.gates error: {exc}", file=sys.stderr)
+        return 2
+    text = json.dumps(report, indent=2)
+    if args.report:
+        Path(args.report).write_text(text + "\n")
+    else:
+        print(text)
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
