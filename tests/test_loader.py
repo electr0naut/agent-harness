@@ -1,0 +1,99 @@
+"""Ticket loader: parsing, ordering, card graph."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from harness import HarnessError
+from harness.loader import STAGES, Ticket, load, order, parse_ticket
+
+FIXTURE = Path(__file__).parent.parent / "eval" / "fixture" / "tickets"
+
+
+def ticket(key, rank, blocked_by=()):
+    return Ticket(key=key, title=f"t {key}", rank=rank, blocked_by=list(blocked_by), body="body")
+
+
+def test_parse_fixture_ticket():
+    t = parse_ticket(FIXTURE / "PRC-1.md")
+    assert (t.key, t.rank, t.blocked_by) == ("PRC-1", 1, [])
+    assert "Acceptance criteria" in t.body
+
+
+def test_parse_rejects_missing_front_matter(tmp_path):
+    p = tmp_path / "x.md"
+    p.write_text("no front matter")
+    with pytest.raises(HarnessError, match="front matter"):
+        parse_ticket(p)
+
+
+def test_order_respects_blockers_then_rank():
+    got = [t.key for t in order([ticket("B", 1, ["C"]), ticket("C", 3), ticket("A", 2)])]
+    assert got == ["A", "C", "B"]
+
+
+def test_cycle_names_the_keys():
+    with pytest.raises(HarnessError, match="A, B"):
+        order([ticket("A", 1, ["B"]), ticket("B", 2, ["A"]), ticket("C", 3)])
+
+
+def test_unknown_blocker_is_an_error():
+    with pytest.raises(HarnessError, match="unknown ticket 'Z'"):
+        order([ticket("A", 1, ["Z"])])
+
+
+class FakeKanban:
+    def __init__(self):
+        self.calls = []
+        self.n = 0
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if args[0] == "create":
+            self.n += 1
+            return json.dumps({"id": f"t_{self.n}"})
+        return ""
+
+
+def test_card_graph(tmp_path):
+    k = FakeKanban()
+    cards = load(
+        [ticket("PRC-2", 2, ["PRC-1"]), ticket("PRC-1", 1)], k, Path("/repo"), kit=tmp_path
+    )
+    assert list(cards) == ["PRC-1", "PRC-2"]
+    creates = [c for c in k.calls if c[0] == "create"]
+    assert len(creates) == 14  # (ticket + 6 stages) x 2
+    assert [c for c in k.calls if c[0] == "complete"][0][1] == cards["PRC-1"]["ticket"]
+    stage_cards = [c for c in creates if "--assignee" in c]
+    assert [c[c.index("--assignee") + 1] for c in stage_cards[:6]] == STAGES
+    first = stage_cards[0]
+    assert first[first.index("--idempotency-key") + 1] == "PRC-1:triage"
+    assert first[first.index("--workspace") + 1] == "dir:/repo"
+    # chain: each stage waits on the previous card
+    impl = stage_cards[2]
+    assert impl[impl.index("--parent") + 1] == cards["PRC-1"]["planner"]
+    # cross-ticket: PRC-2's triage also waits on PRC-1's scribe
+    tri2 = stage_cards[6]
+    parents = [tri2[i + 1] for i, a in enumerate(tri2) if a == "--parent"]
+    assert parents == [cards["PRC-2"]["ticket"], cards["PRC-1"]["scribe"]]
+    assert (tmp_path / "work" / "cards" / "PRC-1" / "gatekeeper.md").exists()
+
+
+def test_reviewer_card_is_reserved_for_the_host_runner(tmp_path):
+    load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
+    body = (tmp_path / "work" / "cards" / "PRC-1" / "reviewer.md").read_text()
+    assert "host reviewer runner" in body
+
+
+def test_dry_run_creates_nothing(tmp_path, capsys):
+    k = FakeKanban()
+    load([ticket("PRC-1", 1)], k, Path("/repo"), kit=tmp_path, dry_run=True)
+    assert k.calls == []
+    assert "PRC-1" in capsys.readouterr().out
+
+
+def test_cli_exits_2_on_unreadable_ticket(tmp_path):
+    from harness.loader import main
+
+    assert main([str(tmp_path / "missing.md")]) == 2

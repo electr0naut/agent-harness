@@ -1,0 +1,228 @@
+"""Host reviewer runner: helpers and the whole pass, with fake Qwen, Claude and kanban."""
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from harness import HarnessError
+from harness.reviewer import (
+    Runner,
+    changed_lines,
+    decide,
+    filter_findings,
+    parse_json_object,
+    validate,
+)
+
+KIT_SRC = Path(__file__).parent.parent
+PY = sys.executable
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def world(tmp_path):
+    """A kit folder (schemas + run files) and a fixture repo with branch harness/PRC-1."""
+    kit = tmp_path / "kit"
+    shutil.copytree(KIT_SRC / "schemas", kit / "schemas")
+    run = kit / "work" / "runs" / "PRC-1"
+    run.mkdir(parents=True)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "calc.py").write_text("def div(a, b):\n    return a / b\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "harness/PRC-1")
+    (repo / "calc.py").write_text(
+        "def div(a, b):\n    return a / b\n\ndef half(a):\n    return a / 2\n"
+    )
+    git(repo, "commit", "-qam", "head")
+    (run / "base.txt").write_text(base + "\n")
+    (run / "readiness.json").write_text(
+        json.dumps({"acceptance_criteria": [{"id": "AC1", "text": "half(4) == 2"}]})
+    )
+    cfg = {
+        "commands": {"test_one": f"{PY} -m pytest -q {{id}}"},
+        "review": {"min_confidence": 50, "line_tolerance": 3, "confidence_block": 80},
+    }
+    return kit, repo, run, cfg
+
+
+class FakeKanban:
+    def __init__(self, cards):
+        self.cards, self.calls = cards, []
+
+    def __call__(self, args):
+        self.calls.append(args)
+        return json.dumps(self.cards) if args[0] == "list" else ""
+
+
+FINDING = {
+    "id": "F1",
+    "severity": "high",
+    "confidence": 90,
+    "file": "calc.py",
+    "line": 5,
+    "claim": "half truncates",
+    "failure": "half(3) is 1.5, expected 1",
+    "test_idea": "x",
+}
+
+
+def fake_claude(verdict="stands", test_fails=True, raise_on=None):
+    def call(prompt, schema, cwd, tools):
+        if raise_on:
+            raise HarnessError(raise_on)
+        if "refutations" in schema["properties"]:
+            return {
+                "refutations": [
+                    {"finding_id": "F1", "verdict": verdict, "reason": "r", "counter_evidence": "c"}
+                ]
+            }, 0.02
+        body = "def test_half():\n    assert " + ("False" if test_fails else "True") + "\n"
+        (cwd / "tests").mkdir(exist_ok=True)
+        (cwd / "tests" / "test_proof.py").write_text(body)
+        return {
+            "finding_id": "F1",
+            "test_id": "tests/test_proof.py::test_half",
+            "test_file": "tests/test_proof.py",
+            "could_not_prove_because": "",
+        }, 0.05
+
+    return call
+
+
+def runner(world, findings, **kw):
+    kit, repo, run, cfg = world
+    k = FakeKanban([{"id": "t_9", "title": "PRC-1 · reviewer"}])
+    find = lambda prompt: "Here you go:\n" + json.dumps({"findings": findings}) + "\nDone."  # noqa: E731
+    return Runner(cfg, k, find, kw.get("claude") or fake_claude(), repo, kit), k, run
+
+
+def test_parse_json_object_ignores_prose_and_braces_in_strings():
+    assert parse_json_object('x {"a": "}{"} y') == {"a": "}{"}
+    with pytest.raises(HarnessError):
+        parse_json_object("no json")
+
+
+def test_validate_catches_bad_findings():
+    schema = json.loads((KIT_SRC / "schemas" / "findings.json").read_text())
+    validate({"findings": [FINDING]}, schema)
+    with pytest.raises(HarnessError, match="severity"):
+        validate({"findings": [{**FINDING, "severity": "low"}]}, schema)
+    with pytest.raises(HarnessError, match="unexpected"):
+        validate({"findings": [{**FINDING, "extra": 1}]}, schema)
+
+
+def test_changed_lines_parses_hunk_header(tmp_path):
+    r = tmp_path / "r"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    (r / "f.py").write_text("".join(f"l{i}\n" for i in range(1, 11)))
+    git(r, "add", "-A")
+    git(r, "commit", "-q", "-m", "a")
+    a = git(r, "rev-parse", "HEAD")
+    (r / "f.py").write_text("".join(f"l{i}\n" for i in range(1, 11)) + "n1\nn2\nn3\n")
+    git(r, "commit", "-qam", "b")
+    assert changed_lines(r, a, "HEAD") == {"f.py": {11, 12, 13}}
+
+
+def test_filter_drops_low_confidence_foreign_files_and_far_lines():
+    changed = {"calc.py": {4, 5}}
+    cfg = {"review": {"min_confidence": 50, "line_tolerance": 3}}
+    fs = [
+        FINDING,
+        {**FINDING, "id": "a", "confidence": 10},
+        {**FINDING, "id": "b", "file": "x.py"},
+        {**FINDING, "id": "c", "line": 99},
+    ]
+    kept, dropped = filter_findings(fs, cfg, changed)
+    assert [f["id"] for f in kept] == ["F1"]
+    assert {d["id"]: d["why"] for d in dropped} == {
+        "a": "low confidence",
+        "b": "file not in diff",
+        "c": "line not near a changed line",
+    }
+
+
+@pytest.mark.parametrize(
+    ("sev", "ref", "proof", "conf", "expect"),
+    [
+        ("high", "stands", True, 90, "blocking"),
+        ("high", "stands", None, 90, "blocking_unproven"),
+        ("high", "stands", None, 60, "notes"),
+        ("high", "stands", False, 90, "notes"),
+        ("high", "refuted", None, 95, "notes"),
+        ("critical", "unsure", True, 70, "blocking"),
+        ("medium", "stands", True, 95, "notes"),
+    ],
+)
+def test_decide_table(sev, ref, proof, conf, expect):
+    f = {**FINDING, "severity": sev, "confidence": conf}
+    out = decide(
+        [f],
+        {"F1": {"verdict": ref}},
+        {"F1": {"proven": proof}} if proof is not None or ref else {},
+        {"review": {"confidence_block": 80}},
+    )
+    assert out[expect] == ["F1"]
+
+
+def test_proven_finding_blocks_the_card(world):
+    r, k, run = runner(world, [FINDING])
+    assert r.run_once() == "blocked t_9"
+    verbs = [c[0] for c in k.calls]
+    assert verbs[:2] == ["list", "claim"] and verbs[-1] == "block"
+    assert "--kind" in k.calls[-1] and "needs_input" in k.calls[-1]
+    report = json.loads((run / "review.json").read_text())
+    assert report["decision"]["blocking"] == ["F1"]
+    assert report["proofs"][0]["proven"] is True
+    assert report["cost_usd"] == pytest.approx(0.07)
+    for name in ("findings", "refutations", "proofs"):
+        assert (run / f"{name}.json").exists()
+
+
+def test_test_that_passes_disproves_the_finding_and_card_completes(world):
+    r, k, run = runner(world, [FINDING], claude=fake_claude(test_fails=False))
+    assert r.run_once() == "completed t_9"
+    assert k.calls[-1][0] == "complete" and "--metadata" in k.calls[-1]
+    assert json.loads((run / "review.json").read_text())["decision"]["notes"] == ["F1"]
+
+
+def test_no_findings_completes(world):
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "completed t_9"
+
+
+def test_failure_blocks_transient_and_stops(world):
+    r, k, _ = runner(world, [FINDING], claude=fake_claude(raise_on="claude exploded"))
+    assert r.run_once() == "failed t_9"
+    assert k.calls[-1][:4] == ["block", "t_9", "--kind", "transient"]
+    assert "claude exploded" in k.calls[-1][-1]
+
+
+def test_idle_when_no_ready_card(world):
+    kit, repo, run, cfg = world
+    r = Runner(cfg, FakeKanban([]), lambda p: "", fake_claude(), repo, kit)
+    assert r.run_once() == "idle"
+
+
+def test_budget_cap_blocks(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["max_usd_per_card"] = 0.01
+    r, k, _ = runner((kit, repo, run, cfg), [FINDING])
+    assert r.run_once() == "failed t_9"
+    assert "budget" in k.calls[-1][-1]

@@ -1,0 +1,211 @@
+"""Ticket loader: turns tickets/*.md into Kanban cards (HERMES_ORCHESTRATION B3). Stdlib only.
+
+Per ticket, in dependency order: a parent card holding the ticket text (completed at once so its text
+reaches the stage cards as "Parent task results"), then six stage cards chained with --parent. The first
+stage card also waits on the last card of every ticket in `blocked_by`.
+"""  # noqa: E501
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import HarnessError
+
+STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
+KIT = Path("/srv/lab/agent-harness")
+SCHEMAS = KIT / "schemas"
+Kanban = Callable[[list[str]], str]
+
+
+@dataclass
+class Ticket:
+    key: str
+    title: str
+    rank: int
+    blocked_by: list[str] = field(default_factory=list)
+    labels: list[str] = field(default_factory=list)
+    body: str = ""
+
+
+def parse_ticket(path: Path) -> Ticket:
+    text = path.read_text()
+    m = re.match(r"\A\+\+\+\n(.*?)\n\+\+\+\n(.*)\Z", text, re.S)
+    if not m:
+        raise HarnessError(f"{path}: missing +++ front matter")
+    try:
+        meta = tomllib.loads(m.group(1))
+        return Ticket(
+            key=meta["key"],
+            title=meta["title"],
+            rank=int(meta.get("rank", 0)),
+            blocked_by=list(meta.get("blocked_by", [])),
+            labels=list(meta.get("labels", [])),
+            body=m.group(2).strip(),
+        )
+    except (KeyError, tomllib.TOMLDecodeError) as exc:
+        raise HarnessError(f"{path}: bad front matter ({exc!r})") from exc
+
+
+def order(tickets: list[Ticket]) -> list[Ticket]:
+    """Dependency order (ties by rank, then key). A cycle stops the load and names its keys."""
+    by_key = {t.key: t for t in tickets}
+    if len(by_key) != len(tickets):
+        raise HarnessError("duplicate ticket keys")
+    for t in tickets:
+        for dep in t.blocked_by:
+            if dep not in by_key:
+                raise HarnessError(f"{t.key} is blocked_by unknown ticket {dep!r}")
+    done: list[Ticket] = []
+    left = sorted(tickets, key=lambda t: (t.rank, t.key))
+    placed: set[str] = set()
+    while left:
+        ready = [t for t in left if all(d in placed for d in t.blocked_by)]
+        if not ready:
+            raise HarnessError(f"dependency cycle among: {', '.join(sorted(t.key for t in left))}")
+        nxt = ready[0]
+        done.append(nxt)
+        placed.add(nxt.key)
+        left.remove(nxt)
+    return done
+
+
+def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
+    run = kit / "work" / "runs" / t.key
+    sch = kit / "schemas"
+    common = (
+        f"Ticket {t.key}: {t.title}. The ticket text is in the parent task results.\n"
+        f"Work folder for this ticket's JSON files: {run} (create it if missing).\n"
+        f"Fixture repository: {repo} (local only; never push, never add a remote).\n"
+        "Write files with the file-writing tool, never with shell redirection or heredocs.\n"
+        "Finish by calling kanban_complete with a short summary and the stage's JSON as metadata, "
+        "or kanban_block with a reason.\n\n"
+    )
+    bodies = {
+        "triage": (
+            f"Judge readiness. Follow your role. Write {run}/readiness.json (schema {sch}/readiness.json) "  # noqa: E501
+            "and pass the same JSON as metadata. If `ready` is false, call kanban_block with kind "
+            "needs_input and the questions for the author."
+        ),
+        "planner": (
+            f"Plan the ticket from {run}/readiness.json. Write {run}/plan.json (schema {sch}/plan.json) "  # noqa: E501
+            "and pass it as metadata. If the plan cannot cover every criterion, call kanban_block."
+        ),
+        "implementer": (
+            f"In {repo}: run `git -C {repo} rev-parse main` and save the sha in {run}/base.txt; create "  # noqa: E501
+            f"branch harness/{t.key} from main and check it out; write the planned tests, then the code; "  # noqa: E501
+            "run the project's lint and the planned tests; commit on that branch. "
+            f"Write {run}/implement.json (schema {sch}/implement.json) and pass it as metadata. "
+            "If lint or the planned tests still fail after 2 attempts, call kanban_block."
+        ),
+        "gatekeeper": (
+            f"Read the base sha from {run}/base.txt with the file tool, then run exactly this one command "  # noqa: E501
+            f"with the sha substituted: {kit}/.venv-container/bin/python -m harness.gates "
+            f"--config {kit}/harness.toml --repo {repo} --base <sha> --head harness/{t.key} "
+            f"--implement {run}/implement.json --acs {run}/readiness.json --report {run}/gates.json . "  # noqa: E501
+            "Make no judgment calls. Read the report file and pass its JSON as metadata. If the exit code "  # noqa: E501
+            "is not 0, call kanban_block with the failing fields."
+        ),
+        "reviewer": ("Reserved for the host reviewer runner: do not work this card."),
+        "scribe": (
+            f"Write {run}/handoff.md as the handoff skill says, plus the MR description from "
+            f"{kit}/template/mr_description.md filled from the JSON files in {run}. Pass the two paths "  # noqa: E501
+            "as metadata. Never push."
+        ),
+    }
+    return common + bodies[stage] + "\n"
+
+
+def create_card(kanban: Kanban, title: str, body_file: Path, key: str, **opts) -> str:
+    args = ["create", title, "--body-file", str(body_file), "--idempotency-key", key, "--json"]
+    if opts.get("assignee"):
+        args += ["--assignee", opts["assignee"]]
+    for parent in opts.get("parents", []):
+        args += ["--parent", parent]
+    if opts.get("workspace"):
+        args += ["--workspace", opts["workspace"]]
+    try:
+        return json.loads(kanban(args))["id"]
+    except (ValueError, KeyError) as exc:
+        raise HarnessError(f"could not read the new card id for {title!r}: {exc!r}") from exc
+
+
+def load(
+    tickets: list[Ticket], kanban: Kanban, repo: Path, kit: Path = KIT, dry_run: bool = False
+) -> dict[str, dict[str, str]]:
+    """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}."""
+    cards: dict[str, dict[str, str]] = {}
+    cdir = kit / "work" / "cards"
+    for t in order(tickets):
+        tdir = cdir / t.key
+        ids: dict[str, str] = {}
+        if dry_run:
+            print(f"{t.key}: parent + {' -> '.join(STAGES)}; waits on {t.blocked_by or 'nothing'}")
+            cards[t.key] = {s: f"<{t.key}:{s}>" for s in ["ticket", *STAGES]}
+            continue
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "ticket.md").write_text(f"# {t.key}: {t.title}\n\n{t.body}\n")
+        ids["ticket"] = create_card(
+            kanban, f"{t.key}: {t.title}", tdir / "ticket.md", f"{t.key}:ticket"
+        )
+        kanban(["complete", ids["ticket"], "--summary", f"{t.key}: {t.title}\n\n{t.body}"])
+        prev = ids["ticket"]
+        for stage in STAGES:
+            (tdir / f"{stage}.md").write_text(stage_body(stage, t, repo, kit))
+            parents = [prev]
+            if stage == "triage":
+                parents += [cards[d]["scribe"] for d in t.blocked_by]
+            ids[stage] = create_card(
+                kanban,
+                f"{t.key} · {stage}",
+                tdir / f"{stage}.md",
+                f"{t.key}:{stage}",
+                assignee=stage,
+                parents=parents,
+                workspace=f"dir:{repo}",
+            )
+            prev = ids[stage]
+        cards[t.key] = ids
+    return cards
+
+
+def hermes_kanban(args: list[str]) -> str:
+    proc = subprocess.run(
+        ["docker", "exec", "-u", "hermes", "hermes", "hermes", "kanban", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise HarnessError(
+            f"kanban {' '.join(args[:2])} failed ({proc.returncode}): {proc.stderr.strip()}"
+        )
+    return proc.stdout
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="harness.loader")
+    ap.add_argument("tickets", nargs="+", help="ticket files, e.g. eval/fixture/tickets/PRC-1.md")
+    ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        tickets = [parse_ticket(Path(p)) for p in args.tickets]
+        cards = load(tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run)
+    except (HarnessError, OSError) as exc:
+        print(f"harness.loader error: {exc}", file=sys.stderr)
+        return 2
+    if not args.dry_run:
+        print(json.dumps(cards, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

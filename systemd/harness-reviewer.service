@@ -1,0 +1,8 @@
+[Unit]
+Description=Harness host reviewer runner (one pass)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/lab/agent-harness
+ExecStart=/srv/lab/agent-harness/.venv/bin/python -m harness.reviewer
+TimeoutStartSec=3600

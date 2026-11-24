@@ -4,10 +4,10 @@
 [project]
 key_prefix = "PRC"
 base_branch = "main"
-repo = "/ledger/fixture-repo"
+repo = "/srv/lab/agent-harness/work/fixture-repo"
 tickets_dir = "eval/fixture/tickets"
-work_dir = "/ledger/work"
-ledger = "/ledger/ledger.jsonl"
+work_dir = "/srv/lab/agent-harness/work"
+ledger = "/srv/lab/agent-harness/work/ledger.jsonl"
 
 [claude]
 bin = "claude"
@@ -26,12 +26,12 @@ allowed_tools = [
 ]
 
 [commands]
-lint = "ruff check ."
+lint = "/srv/lab/agent-harness/.venv-container/bin/ruff check ."
 typecheck = ""
-test_full = "python -m pytest -q"
+test_full = "/srv/lab/agent-harness/.venv-container/bin/python -m pytest -q"
 test_affected = ""
-test_one = "python -m pytest -q {id}"
-collect = "python -m pytest --collect-only -q"
+test_one = "/srv/lab/agent-harness/.venv-container/bin/python -m pytest -q {id}"
+collect = "/srv/lab/agent-harness/.venv-container/bin/python -m pytest --collect-only -q"
 collect_regex = '^\S+::\S+'
 test_globs = ["tests/*"]
 
