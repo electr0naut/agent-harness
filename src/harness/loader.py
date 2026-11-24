@@ -96,13 +96,18 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
         ),
         "planner": (
             f"Plan the ticket from {run}/readiness.json. Write {run}/plan.json (schema {sch}/plan.json) "  # noqa: E501
-            "and pass it as metadata. If the plan cannot cover every criterion, call kanban_block."
+            "and pass it as metadata. Name every planned test by its full pytest node id, exactly as "  # noqa: E501
+            "`pytest --collect-only -q` prints it (for example `tests/test_money.py::test_add`), never a bare "  # noqa: E501
+            "function name. If the plan cannot cover every criterion, call kanban_block."
         ),
         "implementer": (
             f"In {repo}: run `git -C {repo} rev-parse main` and save the sha in {run}/base.txt; create "  # noqa: E501
             f"branch harness/{t.key} from main and check it out; write the planned tests, then the code; "  # noqa: E501
             "run the project's lint and the planned tests; commit on that branch. "
-            f"Write {run}/implement.json (schema {sch}/implement.json) and pass it as metadata. "
+            f"Write {run}/implement.json (schema {sch}/implement.json) and pass it as metadata. In "
+            "`ac_tests` and `extra_tests` give each test as its full pytest node id, copied from "
+            "`pytest --collect-only -q` (for example `tests/test_money.py::test_add`), never a bare function "  # noqa: E501
+            "name: the gates compare ids exactly. "
             "If lint or the planned tests still fail after 2 attempts, call kanban_block."
         ),
         "gatekeeper": (

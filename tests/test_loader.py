@@ -97,3 +97,10 @@ def test_cli_exits_2_on_unreadable_ticket(tmp_path):
     from harness.loader import main
 
     assert main([str(tmp_path / "missing.md")]) == 2
+
+
+def test_planner_and_implementer_cards_demand_full_node_ids(tmp_path):
+    load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
+    for stage in ("planner", "implementer"):
+        body = (tmp_path / "work" / "cards" / "PRC-1" / f"{stage}.md").read_text()
+        assert "full pytest node id" in body and "never a bare" in body
