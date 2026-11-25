@@ -1,0 +1,62 @@
+"""Keep a triage-bounced ticket from holding up the independent tickets behind it.
+
+Tickets run one at a time: each ticket's `triage` card waits on the previous ticket's `scribe`.
+A ticket that bounces at triage never reaches `scribe`, so the queue would stall. Each pass (run
+by the host runner, which already polls every minute) moves the next ticket's wait to the nearest
+earlier ticket that has a `scribe` card, unless it is `blocked_by` the bounced one. Only `kanban`
+calls.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+Kanban = Callable[[list[str]], str]
+
+
+def write_queue(kit: Path, tickets) -> None:
+    d = kit / "work" / "cards"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "queue.json").write_text(
+        json.dumps([{"key": t.key, "blocked_by": list(t.blocked_by)} for t in tickets], indent=1)
+    )
+
+
+def relink_bounced(kanban: Kanban, kit: Path) -> list[str]:
+    path = kit / "work" / "cards" / "queue.json"
+    if not path.exists():
+        return []
+    queue = json.loads(path.read_text())
+    cards = {
+        c["title"]: c for c in json.loads(kanban(["list", "--json"])) if c["status"] != "archived"
+    }
+    log: list[str] = []
+    for i, t in enumerate(queue[:-1]):
+        tri = cards.get(f"{t['key']} · triage")
+        scribe = cards.get(f"{t['key']} · scribe")
+        nxt = queue[i + 1]
+        ntri = cards.get(f"{nxt['key']} · triage")
+        if not (tri and scribe and ntri) or tri["status"] != "blocked" or ntri["status"] != "todo":
+            continue
+        if t["key"] in nxt["blocked_by"]:
+            continue  # a dependent ticket keeps waiting
+        parents = json.loads(kanban(["show", ntri["id"], "--json"]))["parents"]
+        if scribe["id"] not in parents:
+            continue
+        kanban(["unlink", scribe["id"], ntri["id"]])
+        pred = next(
+            (
+                cards[f"{q['key']} · scribe"]
+                for q in reversed(queue[:i])
+                if f"{q['key']} · scribe" in cards
+            ),
+            None,
+        )
+        note = f"{t['key']} bounced at triage: {nxt['key']} no longer waits for {t['key']}"
+        if pred and pred["id"] not in parents:
+            kanban(["link", pred["id"], ntri["id"]])
+            note += f", waits for the {pred['title'].split(' ')[0]} scribe instead"
+        log.append(note)
+    return log

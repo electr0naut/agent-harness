@@ -634,3 +634,32 @@ def test_second_reply_can_succeed_after_a_bad_first(world):
     r, k, _ = runner(world, [])
     r.find = lambda p: replies.pop(0)
     assert r.run_once() == "completed t_9"
+
+
+def test_copy_nofollow_copies_and_refuses_symlinks(tmp_path):
+    from harness.reviewer import copy_nofollow
+
+    src, dst, other = tmp_path / "s", tmp_path / "d", tmp_path / "o"
+    for d in (src / "tests", dst, other):
+        d.mkdir(parents=True)
+    (src / "tests" / "test_a.py").write_text("x")
+    copy_nofollow(src, dst, "tests/test_a.py")
+    assert (dst / "tests" / "test_a.py").read_text() == "x"
+    # a file symlink at the destination is refused, and its target is untouched
+    (other / "victim").write_text("keep")
+    (dst / "tests" / "test_a.py").unlink()
+    (dst / "tests" / "test_a.py").symlink_to(other / "victim")
+    with pytest.raises(OSError):
+        copy_nofollow(src, dst, "tests/test_a.py")
+    assert (other / "victim").read_text() == "keep"
+    # a directory symlink at the destination or at the source is refused
+    (dst / "tests" / "test_a.py").unlink()
+    (dst / "tests").rmdir()
+    (dst / "tests").symlink_to(other)
+    with pytest.raises(OSError):
+        copy_nofollow(src, dst, "tests/test_a.py")
+    assert not (other / "test_a.py").exists()
+    shutil.rmtree(src / "tests")
+    (src / "tests").symlink_to(other)
+    with pytest.raises(OSError):
+        copy_nofollow(src, dst, "tests/test_a.py")

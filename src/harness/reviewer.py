@@ -12,6 +12,7 @@ import argparse
 import fcntl
 import fnmatch
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, trusted
+from . import HarnessError, queue, trusted
 from .gates import GIT_SAFE, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
@@ -190,6 +191,45 @@ def safe_rel_path(root: Path, rel: str, globs: list[str]) -> Path | None:
         return None
     p = (root / rel).resolve()
     return p if p.is_relative_to(root.resolve()) else None
+
+
+def copy_nofollow(src_root: Path, dest_root: Path, rel: str) -> None:
+    """Copy one file between two container-writable trees without ever following a symlink.
+
+    Each path component is opened relative to its parent with O_NOFOLLOW, so a worker cannot swap a
+    directory for a symlink between a check and the copy.
+    """
+    parts = Path(rel).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    sfd = os.open(src_root, os.O_RDONLY | os.O_DIRECTORY)
+    dfd = os.open(dest_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            nfd = os.open(part, flags, dir_fd=sfd)
+            os.close(sfd)
+            sfd = nfd
+            try:
+                os.mkdir(part, 0o755, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            nfd = os.open(part, flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        src = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=sfd)
+        try:
+            dst = os.open(
+                parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644, dir_fd=dfd
+            )
+            try:
+                while chunk := os.read(src, 65536):
+                    os.write(dst, chunk)
+            finally:
+                os.close(dst)
+        finally:
+            os.close(src)
+    finally:
+        os.close(sfd)
+        os.close(dfd)
 
 
 _FIRST_E = re.compile(r"^E\s+(\S.*)$", re.M)
@@ -426,8 +466,10 @@ class Runner:
                 dest = safe_rel_path(clean, tfile, globs)
                 if src is None or dest is None or not src.is_file():
                     return none(res, "test_file is outside the worktree or not a test path")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dest)
+                try:
+                    copy_nofollow(scratch, clean, tfile)
+                except OSError as exc:  # a symlink or a vanished file: not a proof
+                    return none(res, f"could not copy the test safely: {exc.strerror}")
                 xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
                 try:
                     run_cmd(self.proof_command(clean, xml), clean, timeout, {"id": tid})
@@ -679,6 +721,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
+        try:  # a bounced ticket must not hold the queue; never let this stop the review
+            for line in queue.relink_bounced(hermes_kanban, KIT):
+                print(line)
+        except (HarnessError, OSError, ValueError, KeyError) as exc:
+            print(f"queue relink skipped: {exc}", file=sys.stderr)
         out = Runner(cfg, hermes_kanban, qwen_find, make_claude(cfg), Path(args.repo)).run_once()
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
