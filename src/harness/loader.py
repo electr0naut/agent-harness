@@ -54,20 +54,20 @@ def parse_ticket(path: Path) -> Ticket:
         raise HarnessError(f"{path}: bad front matter ({exc!r})") from exc
 
 
-def order(tickets: list[Ticket]) -> list[Ticket]:
+def order(tickets: list[Ticket], allow_external: bool = False) -> list[Ticket]:
     """Dependency order (ties by rank, then key). A cycle stops the load and names its keys."""
     by_key = {t.key: t for t in tickets}
     if len(by_key) != len(tickets):
         raise HarnessError("duplicate ticket keys")
     for t in tickets:
         for dep in t.blocked_by:
-            if dep not in by_key:
+            if dep not in by_key and not allow_external:
                 raise HarnessError(f"{t.key} is blocked_by unknown ticket {dep!r}")
     done: list[Ticket] = []
     left = sorted(tickets, key=lambda t: (t.rank, t.key))
     placed: set[str] = set()
     while left:
-        ready = [t for t in left if all(d in placed for d in t.blocked_by)]
+        ready = [t for t in left if all(d in placed or d not in by_key for d in t.blocked_by)]
         if not ready:
             raise HarnessError(f"dependency cycle among: {', '.join(sorted(t.key for t in left))}")
         nxt = ready[0]
@@ -160,7 +160,8 @@ def load(
     cdir = kit / "work" / "cards"
     if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
         trusted.init_or_sync(repo, kit / "work", trusted_root)
-    for t in order(tickets):
+    prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
+    for t in order(tickets, allow_external=True):  # a blocker may already be on the board
         tdir = cdir / t.key
         ids: dict[str, str] = {}
         if dry_run:
@@ -178,7 +179,9 @@ def load(
             (tdir / f"{stage}.md").write_text(stage_body(stage, t, repo, kit))
             parents = [prev]
             if stage == "triage":
-                parents += [cards[d]["scribe"] for d in t.blocked_by]
+                parents += [dep_scribe(kanban, cards, d) for d in t.blocked_by]
+                if prev_scribe and prev_scribe not in parents:
+                    parents.append(prev_scribe)
             ids[stage] = create_card(
                 kanban,
                 f"{t.key} · {stage}",
@@ -192,7 +195,18 @@ def load(
             if notify_chat:  # Hermes's own notifier: passive message, no model call, no wake
                 kanban(notify_args(ids[stage], notify_chat))
         cards[t.key] = ids
+        prev_scribe = ids["scribe"]
     return cards
+
+
+def dep_scribe(kanban: Kanban, cards: dict[str, dict[str, str]], key: str) -> str:
+    """The scribe card of a blocker: from this load, or already on the board (a partial reload)."""
+    if key in cards:
+        return cards[key]["scribe"]
+    for c in json.loads(kanban(["list", "--json"])):
+        if c["title"] == f"{key} · scribe" and c["status"] != "archived":
+            return c["id"]
+    raise HarnessError(f"blocker {key} has no scribe card on the board; load it first")
 
 
 def notify_args(card_id: str, chat_id: str) -> list[str]:

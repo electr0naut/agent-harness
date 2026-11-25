@@ -165,8 +165,57 @@ def real_load(kit, root, repo):
     )
 
 
-def test_gatekeeper_command_has_no_stray_trailing_argument(tmp_path):
+def test_gatekeeper_command_is_exactly_the_planned_one(tmp_path):
     load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
     body = (tmp_path / "work" / "cards" / "PRC-1" / "gatekeeper.md").read_text()
-    assert "gates.json ." not in body and " . " not in body
-    assert "--report " + str(tmp_path) in body or "--report" in body
+    run = tmp_path / "work" / "runs" / "PRC-1"
+    cmd = (
+        f"{tmp_path}/.venv-container/bin/python -m harness.gates --config {tmp_path}/harness.toml "
+        f"--repo /repo --base <sha> --head harness/PRC-1 --implement {run}/implement.json "
+        f"--acs {run}/readiness.json --report {run}/gates.json"
+    )
+    assert cmd + " (the command ends at gates.json" in body
+    assert "gates.json ." not in body
+
+
+def _triage_parents(k, title_index):
+    creates = [c for c in k.calls if c[0] == "create" and "--assignee" in c]
+    c = creates[title_index]
+    return [c[i + 1] for i, a in enumerate(c) if a == "--parent"]
+
+
+def test_independent_tickets_never_overlap(tmp_path):
+    k = FakeKanban()
+    cards = load([ticket("A-1", 1), ticket("B-2", 2)], k, Path("/repo"), kit=tmp_path)
+    assert cards["A-1"]["scribe"] in _triage_parents(k, 6)  # B-2's triage waits on A-1's scribe
+
+
+def test_dependent_ticket_waits_on_its_blockers_scribe_once(tmp_path):
+    k = FakeKanban()
+    cards = load([ticket("A-1", 1), ticket("B-2", 2, ["A-1"])], k, Path("/repo"), kit=tmp_path)
+    parents = _triage_parents(k, 6)
+    assert parents.count(cards["A-1"]["scribe"]) == 1
+
+
+def test_partial_reload_finds_the_blockers_scribe_on_the_board(tmp_path):
+    class Board(FakeKanban):
+        def __call__(self, args):
+            if args[0] == "list":
+                return json.dumps(
+                    [
+                        {"id": "t_old", "title": "A-1 · scribe", "status": "done"},
+                        {"id": "t_gone", "title": "A-1 · scribe", "status": "archived"},
+                    ]
+                )
+            return super().__call__(args)
+
+    k = Board()
+    load([ticket("B-2", 2, ["A-1"])], k, Path("/repo"), kit=tmp_path)
+    assert "t_old" in _triage_parents(k, 0)
+    with pytest.raises(HarnessError, match="no scribe card"):
+        load([ticket("C-3", 3, ["Z-9"])], FakeKanban2(), Path("/repo"), kit=tmp_path / "x")
+
+
+class FakeKanban2(FakeKanban):
+    def __call__(self, args):
+        return "[]" if args[0] == "list" else super().__call__(args)
