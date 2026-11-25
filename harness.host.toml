@@ -170,3 +170,6 @@ max_retries = 1
 # repo.txt, and its overlay is laid over this file for that repo's runs.
 [repos.fixture-js-repo]
 overlay = "eval/fixture-js/harness.js.toml"
+
+[repos.fix-lens]
+overlay = "eval/fix-lens/harness.fixlens.toml"

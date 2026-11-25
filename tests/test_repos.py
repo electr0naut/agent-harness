@@ -170,3 +170,74 @@ def test_the_gatekeeper_always_hands_the_gates_an_absolute_overlay_path(world, m
         seen["cmd"] == f"echo {kit / repos.NO_OVERLAY}"
         and Path(seen["cmd"].split()[1]).is_absolute()
     )
+
+
+# ---- FIX Lens registration and the loader's hold card ----
+
+
+def test_fix_lens_is_registered_with_its_own_overlay_and_dependency_folder():
+    for name in ("harness.toml", "harness.host.toml"):
+        cfg = tomllib.loads((KIT / name).read_text())
+        assert repos.registry(cfg)["fix-lens"] == "eval/fix-lens/harness.fixlens.toml"
+    overlay = tomllib.loads((KIT / "eval" / "fix-lens" / "harness.fixlens.toml").read_text())
+    assert overlay["commands"]["test_dir"] == "test/"
+    assert overlay["commands"]["deps_dir"] == "/srv/lab/agent-harness/deps/fix-lens/node_modules"
+    assert overlay["mutation"]["engine"] == "stryker"
+    assert overlay["commands"]["collect"] == "node_modules/.bin/vitest list"  # same runner as D4
+
+
+class RecordingBoard:
+    def __init__(self):
+        self.calls, self.n = [], 0
+
+    def __call__(self, args):
+        self.calls.append(args)
+        if args[0] == "create":
+            self.n += 1
+            return f'{{"id": "t_{self.n}"}}'
+        return "[]"
+
+    def creates(self):
+        return [c for c in self.calls if c[0] == "create"]
+
+
+def make_repo(tmp_path):
+    import subprocess
+
+    repo = tmp_path / "work" / "fix-lens"
+    repo.mkdir(parents=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+    (repo / "a.txt").write_text("a")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+    return repo
+
+
+def test_a_hold_card_keeps_the_queue_from_starting_and_is_unassigned(tmp_path):
+    board = RecordingBoard()
+    repo = make_repo(tmp_path)
+    tickets = [loader.Ticket("FXL-1", "One", 1), loader.Ticket("FXL-2", "Two", 2, ["FXL-1"])]
+    cards = loader.load(
+        tickets, board, repo, kit=tmp_path / "kit", trusted_root=tmp_path / "s" / "trusted",
+        hold="until the lockdown is verified",
+    )  # fmt: skip
+    first = board.creates()[0]
+    assert first[1].startswith("HOLD: ") and "--assignee" not in first  # nobody can work it
+    hold = cards["_hold"]["hold"]
+    triage1 = next(c for c in board.creates() if c[1] == "FXL-1 · triage")
+    parents1 = [triage1[i + 1] for i, a in enumerate(triage1) if a == "--parent"]
+    assert hold in parents1  # the first ticket cannot start until the hold card is completed
+    triage2 = next(c for c in board.creates() if c[1] == "FXL-2 · triage")
+    parents2 = [triage2[i + 1] for i, a in enumerate(triage2) if a == "--parent"]
+    assert hold not in parents2 and cards["FXL-1"]["scribe"] in parents2  # then the usual order
+
+
+def test_without_a_hold_there_is_no_extra_card(tmp_path):
+    board = RecordingBoard()
+    repo = make_repo(tmp_path)
+    cards = loader.load(
+        [loader.Ticket("FXL-1", "One", 1)], board, repo, kit=tmp_path / "kit",
+        trusted_root=tmp_path / "s" / "trusted",
+    )  # fmt: skip
+    assert "_hold" not in cards and not any(c[1].startswith("HOLD") for c in board.creates())

@@ -1,0 +1,37 @@
+# FIX Lens: the JavaScript overlay (Vitest + jsdom), with its own dependency folder.
+# Same commands as eval/fixture-js/harness.js.toml; only deps_dir differs.
+# Config values that differ for a Vitest project. Everything not listed keeps the pytest default.
+# `deps_dir` is an installed node_modules that every worktree gets as a symlink (installing is not a
+# gate step); the commands run from the worktree root, so the Vitest binary is a relative path.
+[commands]
+lint = ""
+typecheck = ""
+test_full = "node_modules/.bin/vitest run"
+test_affected = ""
+test_one = "node_modules/.bin/vitest run {file} -t {name_re}"
+collect = "node_modules/.bin/vitest list"
+collect_regex = '^\S+ > .+'
+collect_display = "vitest list"
+id_example = "test/slug.test.js > slugify > lowercases"
+id_kind = "Vitest test id (file > suite > test)"
+test_dir = "test/"
+id_sep = " > "
+test_globs = ["test/*"]
+no_tests_exit_codes = []
+# Not under work/: work/ stays worker-writable, and a worker that owns the parent folder can rename
+# even a root-owned dependency folder and put its own in its place.
+deps_dir = "/srv/lab/agent-harness/deps/fix-lens/node_modules"
+
+[review]
+prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run {{file}} -t {{name_re}} --reporter=junit --outputFile={xml}"
+proof_failure_types = ["AssertionError"]
+
+[score]
+junit_style = "file"
+hidden_glob = "*.test.js"
+tests_dir = "test"
+count_regex = '^\s*(?:test|it)\('
+cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run --reporter=junit --outputFile={xml}"
+
+[mutation]
+engine = "stryker"

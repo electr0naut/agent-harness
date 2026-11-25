@@ -184,8 +184,14 @@ def load(
     dry_run: bool = False,
     notify_chat: str | None = None,
     trusted_root: Path | None = None,
+    hold: str | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}."""
+    """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}.
+
+    `hold` creates one unassigned card that the first ticket's triage waits for (nobody works an
+    unassigned card): the tickets are on the board but nothing starts until that card is completed.
+    The id comes back under `"_hold"`.
+    """
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
     if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
@@ -195,6 +201,11 @@ def load(
         queue.write_queue(order(tickets, allow_external=True), trusted_root)
         risk.record_labels(tickets, trusted_root)  # host-only: the review's tier reads them
     prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
+    if hold and not dry_run:
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "hold.md").write_text(f"Hold: {hold}\nComplete this card to let the queue start.\n")
+        prev_scribe = create_card(kanban, f"HOLD: {hold}", cdir / "hold.md", f"hold:{hold}")
+        cards["_hold"] = {"hold": prev_scribe}
     for t in order(tickets, allow_external=True):  # a blocker may already be on the board
         tdir = cdir / t.key
         ids: dict[str, str] = {}
@@ -284,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("tickets", nargs="+", help="ticket files, e.g. eval/fixture/tickets/PRC-1.md")
     ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--hold", help="load the tickets but keep them waiting on a hold card")
     ap.add_argument(
         "--notify-telegram",
         action="store_true",
@@ -294,8 +306,9 @@ def main(argv: list[str] | None = None) -> int:
         tickets = [parse_ticket(Path(p)) for p in args.tickets]
         chat = telegram_home_chat() if args.notify_telegram and not args.dry_run else None
         cards = load(
-            tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run, notify_chat=chat
-        )
+            tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run, notify_chat=chat,
+            hold=args.hold,
+        )  # fmt: skip
     except (HarnessError, OSError) as exc:
         print(f"harness.loader error: {exc}", file=sys.stderr)
         return 2
