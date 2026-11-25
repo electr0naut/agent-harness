@@ -1,0 +1,332 @@
+"""D3: mutation testing on the changed lines, as a gate field that reports and never blocks.
+
+For Python the engine is mutmut: it mutates the changed source files, runs the tests per mutant, and
+the survivors are then filtered to the lines the diff changed. Each survivor is attributed to the
+acceptance criteria whose tests *cover* it (mutmut's `tests-for-mutant`), so the report says "AC3's
+tests execute this line and still pass when it is mutated". A survivor no test covers is reported
+separately. The whole run has a time cap; a partial run is marked `incomplete`.
+
+The gate field never changes `passed`: it is report-only until the reviewer decides otherwise.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import shlex
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from . import HarnessError
+
+Run = Callable[[str, Path, int], tuple[int, str]]
+STATUS = re.compile(r"^\s+(\S+): (.+?)\s*$")
+
+
+def run_full(command: str, cwd: Path, timeout_s: int) -> tuple[int, str]:
+    """Like gates.run_cmd but keeps the whole output (the results list is long); 124 on timeout."""
+    try:
+        proc = subprocess.run(
+            shlex.split(command), cwd=cwd, capture_output=True, text=True, timeout=timeout_s,
+            check=False,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout_s}s: {command}"
+    except FileNotFoundError as exc:
+        raise HarnessError(f"command not found for {command!r} in {cwd}: {exc}") from exc
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def parse_results(text: str) -> dict[str, str]:
+    """{mutant name: status} from `mutmut results --all true`."""
+    out = {}
+    for line in text.splitlines():
+        m = STATUS.match(line)
+        if m and "__mutmut_" in m.group(1):
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def parse_show(text: str) -> tuple[str, str] | None:
+    """(original line, mutated line) from `mutmut show`: the first `-`/`+` pair of the diff."""
+    removed = added = None
+    for line in text.splitlines():
+        if line.startswith(("---", "+++")):
+            continue
+        if line.startswith("-") and removed is None:
+            removed = line[1:]
+        elif line.startswith("+") and added is None:
+            added = line[1:]
+    return (removed, added) if removed is not None and added is not None else None
+
+
+def function_name(mutant: str) -> str:
+    """`pkg.a.x_sub__mutmut_3` -> `sub`; `pkg.a.xǁKlassǁrun__mutmut_1` -> `run`."""
+    tail = mutant.rsplit(".", 1)[-1].split("__mutmut_")[0]
+    return tail.split("ǁ")[-1] if "ǁ" in tail else tail.removeprefix("x_")
+
+
+def module_file(mutant: str, root: Path) -> Path | None:
+    parts = mutant.split("__mutmut_")[0].split(".")[:-1]
+    for rel in (Path(*parts).with_suffix(".py"), Path(*parts) / "__init__.py"):
+        if (root / rel).is_file():
+            return rel
+    return None
+
+
+def locate(source: str, func: str, original: str) -> list[int]:
+    """Source lines of the mutated statement: inside function `func`, text equal to `original`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    lines = source.splitlines()
+    hits: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == func:
+            for n in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                if lines[n - 1].strip() == original.strip():
+                    hits.append(n)
+    return sorted(set(hits))
+
+
+def ac_for_tests(implement: dict) -> dict[str, list[str]]:
+    return {e["ac"]: list(e.get("test_ids", [])) for e in implement.get("ac_tests", [])}
+
+
+def run_python(
+    cfg: dict,
+    wt: Path,
+    changed: dict[str, set[int]],
+    implement: dict,
+    run: Run,
+    test_globs: list[str],
+    is_test: Callable[[str, list[str]], bool],
+) -> dict:
+    m = cfg.get("mutation", {})
+    cmd = m.get("cmd")
+    if not cmd:
+        raise HarnessError("mutation.cmd is not set")
+    cap = int(m.get("time_cap_s", 300))
+    src = sorted(
+        p for p in changed if p.endswith(".py") and not is_test(p, test_globs) and changed[p]
+    )
+    if not src:
+        return {"ran": False, "skipped": "no changed source lines to mutate"}
+    dirs = sorted({str(Path(p).parent) if str(Path(p).parent) != "." else "." for p in src})
+    keep = {str(Path(p)) for p in src}
+    others = sorted(
+        str(q.relative_to(wt))
+        for d in dirs
+        for q in (wt / d).glob("*.py")
+        if str(q.relative_to(wt)) not in keep
+    )
+    (wt / "setup.cfg").write_text(
+        "[mutmut]\n"
+        "source_paths =\n" + "".join(f"  {d}/\n" for d in dirs) + "do_not_mutate =\n"
+        + "".join(f"  {o}\n" for o in others)
+        + "pytest_add_cli_args_test_selection =\n  tests/\n"
+    )  # fmt: skip
+    started = time.monotonic()
+    code, out = run(f"{cmd} run", wt, cap)
+    incomplete = code == 124
+    _, listing = run(f"{cmd} results --all true", wt, 60)
+    status = parse_results(listing)
+    if not status:
+        return {"ran": True, "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}
+    by_ac = ac_for_tests(implement)
+    deadline = started + cap * 1.5  # reading results is cheap but each `show` starts a process
+    survivors, counts = [], {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0}
+    limit = int(m.get("max_survivors_listed", 30))
+    for name, st in sorted(status.items()):
+        if time.monotonic() > deadline:
+            incomplete = True
+            break
+        rel = module_file(name, wt)
+        _, shown = run(f"{cmd} show {name}", wt, 60)
+        pair = parse_show(shown)
+        lines = []
+        if rel and pair:
+            lines = locate((wt / rel).read_text(), function_name(name), pair[0])
+        in_scope = [n for n in lines if n in changed.get(str(rel), set())]
+        if not in_scope:
+            continue  # not on a line the diff changed
+        if st == "killed":
+            counts["killed"] += 1
+        elif st == "timeout":
+            counts["timeout"] += 1
+        elif st in ("no tests", "skipped"):
+            counts["no_tests"] += 1
+        elif st == "survived":
+            counts["survived"] += 1
+            if len(survivors) < limit:
+                _, tl = run(f"{cmd} tests-for-mutant {name}", wt, 60)
+                tests = [t.strip() for t in tl.splitlines() if "::" in t and " " not in t.strip()]
+                survivors.append({
+                    "mutant": name, "file": str(rel), "line": in_scope[0],
+                    "original": pair[0].strip(), "mutated": pair[1].strip(), "tests": tests,
+                    "acs": sorted(a for a, ids in by_ac.items() if set(ids) & set(tests)),
+                })  # fmt: skip
+        else:
+            counts["other"] += 1
+    per_ac = {a: sorted(s["mutant"] for s in survivors if a in s["acs"]) for a in by_ac}
+    return {
+        "ran": True, "engine": "mutmut", "incomplete": incomplete,
+        "seconds": round(time.monotonic() - started, 1), **counts,
+        "survivors": survivors,
+        "survivors_by_ac": {a: v for a, v in per_ac.items() if v},
+        "uncovered_survivors": [s["mutant"] for s in survivors if not s["tests"]],
+        "blocking": False,
+    }  # fmt: skip
+
+
+JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
+
+
+def line_ranges(lines: set[int]) -> list[tuple[int, int]]:
+    """Contiguous runs of changed lines: {2,3,4,9} -> [(2, 4), (9, 9)]."""
+    out: list[tuple[int, int]] = []
+    for n in sorted(lines):
+        if out and n == out[-1][1] + 1:
+            out[-1] = (out[-1][0], n)
+        else:
+            out.append((n, n))
+    return out
+
+
+def norm_test(name: str) -> str:
+    return " ".join(name.replace(" > ", " ").split())
+
+
+def run_stryker(
+    cfg: dict,
+    wt: Path,
+    changed: dict[str, set[int]],
+    implement: dict,
+    run: Run,
+    test_globs: list[str],
+    is_test: Callable[[str, list[str]], bool],
+) -> dict:
+    """Stryker with the Vitest runner, `mutate` limited to the changed line ranges."""
+    m = cfg.get("mutation", {})
+    cmd = m.get("js_cmd")
+    if not cmd:
+        raise HarnessError("mutation.js_cmd is not set")
+    cap = int(m.get("time_cap_s", 300))
+    src = {
+        p: ls
+        for p, ls in changed.items()
+        if p.endswith(JS_SUFFIXES) and ls and not is_test(p, test_globs)
+    }
+    if not src:
+        return {"ran": False, "skipped": "no changed source lines to mutate"}
+    ranges = [f"{p}:{a}-{b}" for p, ls in sorted(src.items()) for a, b in line_ranges(ls)]
+    report = "reports/mutation/mutation.json"
+    (wt / "stryker.config.json").write_text(
+        json.dumps(
+            {
+                "testRunner": "vitest",
+                "mutate": ranges,
+                "reporters": ["json"],
+                "jsonReporter": {"fileName": report},
+                "coverageAnalysis": "perTest",
+                "timeoutMS": int(m.get("mutant_timeout_ms", 20000)),
+                "concurrency": 2,
+                "disableTypeChecks": True,
+                "ignoreStatic": True,
+            }
+        )  # fmt: skip
+    )
+    started = time.monotonic()
+    code, out = run(f"{cmd} run", wt, cap)
+    incomplete = code == 124
+    try:
+        data = json.loads((wt / report).read_text())
+    except (OSError, ValueError):
+        if incomplete:
+            return {"ran": True, "engine": "stryker", "incomplete": True, "blocking": False,
+                    "error": f"stryker hit the {cap}s cap before it wrote a report"}  # fmt: skip
+        return {"ran": True, "error": f"stryker wrote no report (exit {code}): {out[-300:]}"}
+    by_ac = ac_for_tests(implement)
+    ac_of: dict[tuple[str, str], list[str]] = {}
+    for ac, ids in by_ac.items():
+        for tid in ids:
+            f, _, name = tid.partition(" > ")
+            ac_of.setdefault((f, norm_test(name)), []).append(ac)
+    names = {
+        t["id"]: (f, norm_test(t["name"]))
+        for f, info in data.get("testFiles", {}).items()
+        for t in info.get("tests", [])
+    }
+    counts = {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0, "unrun": 0}
+    survivors = []
+    limit = int(m.get("max_survivors_listed", 30))
+    for f, info in sorted(data.get("files", {}).items()):
+        text = info.get("source", "").splitlines()
+        for mu in info.get("mutants", []):
+            line = mu["location"]["start"]["line"]
+            if line not in changed.get(f, set()):
+                continue
+            st = mu["status"]
+            if st == "Killed":
+                counts["killed"] += 1
+            elif st == "Timeout":
+                counts["timeout"] += 1
+            elif st == "NoCoverage":
+                counts["no_tests"] += 1
+            elif st == "Survived" and mu.get("testsCompleted") == 0 and mu.get("coveredBy"):
+                counts["unrun"] += 1  # the engine ran no test for it: unknown, not "survived"
+            elif st == "Survived":
+                counts["survived"] += 1
+                if len(survivors) < limit:
+                    original = text[line - 1].strip() if line <= len(text) else ""
+                    cov = [names[t] for t in mu.get("coveredBy", []) if t in names]
+                    acs = sorted({a for key in cov for a in ac_of.get(key, [])})
+                    survivors.append({
+                        "mutant": f"{f}:{line}:{mu['mutatorName']}#{mu['id']}", "file": f,
+                        "line": line, "original": original,
+                        "mutated": mu.get("replacement", ""),
+                        "tests": [f"{a} > {b}" for a, b in cov], "acs": acs,
+                    })  # fmt: skip
+            else:
+                counts["other"] += 1
+    per_ac = {a: sorted(s["mutant"] for s in survivors if a in s["acs"]) for a in by_ac}
+    warning = (
+        f"Stryker ran no test for {counts['unrun']} mutants that tests cover, so their result is "
+        "unknown, not 'survived'. Known with this Stryker and Vitest: tests inside describe() "
+        "blocks are not run per mutant; use top-level test() calls."
+        if counts["unrun"]
+        else None
+    )
+    return {
+        "ran": True, "engine": "stryker", "incomplete": incomplete, "warning": warning,
+        "seconds": round(time.monotonic() - started, 1), **counts, "survivors": survivors,
+        "survivors_by_ac": {a: v for a, v in per_ac.items() if v},
+        "uncovered_survivors": [s["mutant"] for s in survivors if not s["tests"]],
+        "blocking": False,
+    }  # fmt: skip
+
+
+def gate_field(
+    cfg: dict,
+    wt: Path,
+    changed: dict[str, set[int]],
+    implement: dict,
+    test_globs: list[str],
+    is_test: Callable[[str, list[str]], bool],
+    run: Run = run_full,
+) -> dict:
+    """The `mutation` field of the gates report. Never raises, never blocks."""
+    m = cfg.get("mutation", {})
+    if not m.get("enabled", False):
+        return {"ran": False, "skipped": "mutation testing is off ([mutation] enabled = false)"}
+    try:
+        engine = {"mutmut": run_python, "stryker": run_stryker}.get(m.get("engine", "mutmut"))
+        if engine is None:
+            raise HarnessError(f"unknown mutation engine {m.get('engine')!r}")
+        return engine(cfg, wt, changed, implement, run, test_globs, is_test)
+    except (HarnessError, OSError, ValueError) as exc:
+        return {"ran": False, "error": str(exc)[:300], "blocking": False}

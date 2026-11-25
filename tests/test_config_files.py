@@ -40,3 +40,13 @@ def test_risk_table_has_no_unknown_or_dead_keys(name):
     for pattern in ("auth/*", "*/auth/*", "payments/*", "*/payments/*", "infra/*", "*/infra/*"):
         assert pattern in risk["high_risk_globs"]
     assert "risk:high" in risk["high_risk_labels"]
+
+
+@pytest.mark.parametrize("name", ["harness.toml", "harness.host.toml"])
+def test_mutation_table_is_known_and_off(name):
+    m = tomllib.loads((KIT / name).read_text())["mutation"]
+    assert set(m) == {
+        *("enabled", "engine", "cmd", "js_cmd"),
+        *("mutant_timeout_ms", "time_cap_s", "max_survivors_listed"),
+    }
+    assert m["enabled"] is False  # report-only and off until the reviewer approves switching it on

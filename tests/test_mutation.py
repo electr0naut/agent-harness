@@ -1,0 +1,573 @@
+"""D3: mutation testing on the changed lines (mutmut), report-only."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from harness import HarnessError, gates, mutation
+from harness.gates import is_test_file
+from harness.gates import run_gates as _run_gates
+from harness.mutation import (
+    ac_for_tests,
+    function_name,
+    gate_field,
+    locate,
+    module_file,
+    parse_results,
+    parse_show,
+)
+
+MUTMUT = Path("/srv/lab/agent-harness/.venv-mutation/bin/mutmut")
+PY = sys.executable
+
+RESULTS = """
+    pkg.calc.x_clamp__mutmut_1: killed
+    pkg.calc.x_clamp__mutmut_2: survived
+    pkg.calc.x_clamp__mutmut_3: survived
+    pkg.calc.x_old__mutmut_1: survived
+    pkg.calc.x_clamp__mutmut_4: timeout
+    pkg.calc.x_clamp__mutmut_5: no tests
+"""
+
+
+def test_parse_results_reads_names_and_statuses():
+    got = parse_results(RESULTS)
+    assert got["pkg.calc.x_clamp__mutmut_2"] == "survived"
+    assert got["pkg.calc.x_clamp__mutmut_5"] == "no tests" and len(got) == 6
+    assert parse_results("warnings.warn('x')\n  some: text") == {}
+
+
+def test_parse_show_takes_the_first_removed_and_added_line():
+    text = "# n: survived\n--- a.py\n+++ a.py\n@@ -1,2 +1,2 @@\n def f(a):\n-    return a + 1\n+    return a - 1\n"
+    assert parse_show(text) == ("    return a + 1", "    return a - 1")
+    assert parse_show("# nothing") is None
+
+
+def test_function_and_module_names_follow_mutmut_naming(tmp_path):
+    assert function_name("pkg.calc.x_clamp__mutmut_3") == "clamp"
+    assert function_name("pkg.calc.xǁMoneyǁadd__mutmut_1") == "add"
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "calc.py").write_text("x = 1\n")
+    assert module_file("pkg.calc.x_clamp__mutmut_3", tmp_path) == Path("pkg/calc.py")
+    assert module_file("pkg.zzz.x_f__mutmut_1", tmp_path) is None
+
+
+def test_locate_finds_the_statement_inside_the_named_function_only():
+    src = "def old():\n    return a + 1\n\n\ndef new(a):\n    return a + 1\n"
+    assert locate(src, "new", "    return a + 1") == [6]
+    assert locate(src, "old", "return a + 1") == [2]
+    assert locate("def (:", "f", "x") == []
+
+
+def test_ac_for_tests_maps_criteria_to_test_ids():
+    impl = {"ac_tests": [{"ac": "AC1", "test_ids": ["t.py::a"]}, {"ac": "AC2", "test_ids": []}]}
+    assert ac_for_tests(impl) == {"AC1": ["t.py::a"], "AC2": []}
+
+
+# ---- the run, with a fake mutmut ----
+
+
+class FakeMutmut:
+    def __init__(self, results=RESULTS, run_code=0, shows=None, tests=None):
+        self.calls, self.results, self.run_code = [], results, run_code
+        self.shows = shows or {}
+        self.tests = tests or {}
+
+    def __call__(self, command, cwd, timeout):
+        self.calls.append(command)
+        if command.endswith(" run"):
+            return self.run_code, "done"
+        if "results" in command:
+            return 0, self.results
+        name = command.split()[-1]
+        if " show " in command:
+            return 0, self.shows.get(name, "")
+        return 0, self.tests.get(name, "")
+
+
+def show(old, new):
+    return f"# x\n--- a\n+++ a\n@@ -1,2 +1,2 @@\n def f():\n-{old}\n+{new}\n"
+
+
+@pytest.fixture
+def pkg(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "other.py").write_text("y = 1\n")
+    (tmp_path / "pkg" / "calc.py").write_text(
+        "def old(a):\n    return a + 1\n\n\ndef clamp(x, lo, hi):\n    if lo > hi:\n        raise ValueError\n    return max(lo, min(x, hi))\n"
+    )
+    return tmp_path
+
+
+CFG = {"mutation": {"enabled": True, "cmd": "mutmut", "time_cap_s": 30}}
+IMPL = {
+    "ac_tests": [
+        {"ac": "AC1", "test_ids": ["tests/t.py::a"]},
+        {"ac": "AC2", "test_ids": ["tests/t.py::b"]},
+    ]
+}  # noqa: E501
+CHANGED = {"pkg/calc.py": {5, 6, 7, 8}, "tests/t.py": {1, 2}}
+
+
+def fake_for(pkg_):
+    return FakeMutmut(
+        shows={
+            "pkg.calc.x_clamp__mutmut_1": show("    return max(lo, min(x, hi))", "    return max(None, min(x, hi))"),
+            "pkg.calc.x_clamp__mutmut_2": show("    return max(lo, min(x, hi))", "    return max(lo, min(x, None))"),
+            "pkg.calc.x_clamp__mutmut_3": show("    if lo > hi:", "    if lo >= hi:"),
+            "pkg.calc.x_old__mutmut_1": show("    return a + 1", "    return a - 1"),
+            "pkg.calc.x_clamp__mutmut_4": show("    return max(lo, min(x, hi))", "    return min(lo, min(x, hi))"),
+            "pkg.calc.x_clamp__mutmut_5": show("    raise ValueError", "    raise ValueError()"),
+        },
+        tests={
+            "pkg.calc.x_clamp__mutmut_2": "tests/t.py::a\n",
+            "pkg.calc.x_clamp__mutmut_3": "",
+        },
+    )  # fmt: skip
+
+
+def run(pkg_, fake, cfg=CFG, changed=CHANGED):
+    return mutation.run_python(cfg, pkg_, changed, IMPL, fake, ["tests/*"], is_test_file)
+
+
+def test_report_counts_only_mutants_on_changed_lines_and_attributes_survivors(pkg):
+    fake = fake_for(pkg)
+    rep = run(pkg, fake)
+    assert rep["engine"] == "mutmut" and rep["blocking"] is False and rep["incomplete"] is False
+    assert (
+        rep["killed"] == 1 and rep["survived"] == 2 and rep["timeout"] == 1 and rep["no_tests"] == 1
+    )
+    assert {s["mutant"] for s in rep["survivors"]} == {
+        "pkg.calc.x_clamp__mutmut_2",
+        "pkg.calc.x_clamp__mutmut_3",
+    }  # noqa: E501
+    assert all(
+        s["line"] in {6, 8} for s in rep["survivors"]
+    )  # old()'s mutant (line 2) is out of scope
+    cov = next(s for s in rep["survivors"] if s["mutant"].endswith("_2"))
+    assert cov["acs"] == ["AC1"] and cov["tests"] == ["tests/t.py::a"] and cov["line"] == 8
+    assert rep["survivors_by_ac"] == {"AC1": ["pkg.calc.x_clamp__mutmut_2"]}
+    assert rep["uncovered_survivors"] == ["pkg.calc.x_clamp__mutmut_3"]  # no test runs this line
+
+
+def test_only_the_changed_files_are_mutated(pkg):
+    run(pkg, fake_for(pkg))
+    cfg = (pkg / "setup.cfg").read_text()
+    assert "pkg/" in cfg and "pkg/calc.py" not in cfg.split("do_not_mutate")[0]
+    assert "pkg/other.py" in cfg.split("do_not_mutate")[1]  # unchanged sibling: not mutated
+    assert "pkg/__init__.py" in cfg.split("do_not_mutate")[1]
+
+
+def test_tests_only_changes_have_nothing_to_mutate(pkg):
+    rep = run(pkg, FakeMutmut(), changed={"tests/t.py": {1}})
+    assert rep == {"ran": False, "skipped": "no changed source lines to mutate"}
+
+
+def test_time_cap_marks_the_run_incomplete(pkg):
+    rep = run(pkg, FakeMutmut(results=RESULTS, run_code=124))
+    assert rep["incomplete"] is True and rep["blocking"] is False
+
+
+def test_survivor_list_is_capped(pkg):
+    cfg = {"mutation": {**CFG["mutation"], "max_survivors_listed": 1}}
+    rep = run(pkg, fake_for(pkg), cfg=cfg)
+    assert rep["survived"] == 2 and len(rep["survivors"]) == 1
+
+
+def test_no_results_is_reported_as_an_error_not_a_pass(pkg):
+    rep = run(pkg, FakeMutmut(results=""))
+    assert "no results" in rep["error"] and rep["ran"] is True
+
+
+def test_gate_field_is_off_by_default_and_never_raises(pkg):
+    assert gate_field({}, pkg, CHANGED, IMPL, ["tests/*"], is_test_file)["ran"] is False
+    boom = lambda *a: (_ for _ in ()).throw(OSError("no mutmut"))  # noqa: E731
+    out = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=boom)
+    assert out["ran"] is False and "no mutmut" in out["error"] and out["blocking"] is False
+    bad = gate_field({"mutation": {"enabled": True}}, pkg, CHANGED, IMPL, ["tests/*"], is_test_file)
+    assert "mutation.cmd" in bad["error"]
+
+
+# ---- inside the gates ----
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()  # fmt: skip
+
+
+def commit(repo, files, msg):
+    for rel, body in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+    return git(repo, "rev-parse", "HEAD")
+
+
+CALC = "def clamp(x, lo, hi):\n    if lo > hi:\n        raise ValueError('bad range')\n    return max(lo, min(x, hi))\n"  # noqa: E501
+WEAK = "from pkg.calc import clamp\n\n\ndef test_inside():\n    assert clamp(5, 0, 10) == 5\n"
+STRONG = (
+    WEAK
+    + "\n\ndef test_low():\n    assert clamp(-1, 0, 10) == 0\n\n\ndef test_high():\n    assert clamp(11, 0, 10) == 10\n\n\ndef test_bad():\n    import pytest\n\n    with pytest.raises(ValueError):\n        clamp(1, 5, 0)\n"
+)  # noqa: E501
+
+
+def gates_cfg(enabled=True):
+    return {
+        "commands": {
+            "lint": "", "typecheck": "", "test_affected": "",
+            "test_full": f"{PY} -m pytest -q", "test_one": f"{PY} -m pytest -q {{id}}",
+            "collect": f"{PY} -m pytest --collect-only -q", "collect_regex": r"^\S+::\S+",
+            "test_globs": ["tests/*"],
+        },
+        "tests": {"max_per_ac": 3},
+        "gates": {"cmd_timeout_s": 120},
+        "mutation": {"enabled": enabled, "cmd": str(MUTMUT), "time_cap_s": 120},
+    }  # fmt: skip
+
+
+@pytest.fixture
+def calc_repo(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    base = commit(r, {"pkg/__init__.py": "", "tests/__init__.py": "", "README.md": "x\n"}, "base")
+    return r, base
+
+
+def test_survivors_never_change_passed(calc_repo, monkeypatch):
+    r, base = calc_repo
+    head = commit(r, {"pkg/calc.py": CALC, "tests/test_calc.py": WEAK}, "head")
+    fake = {
+        "ran": True,
+        "engine": "mutmut",
+        "survived": 9,
+        "survivors": [{"mutant": "m"}],
+        "blocking": False,
+    }  # noqa: E501
+    monkeypatch.setattr(mutation, "run_python", lambda *a, **k: fake)
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["tests/test_calc.py::test_inside"]}],
+        "extra_tests": [],
+    }  # noqa: E501
+    rep = _run_gates(gates_cfg(), r, base, head, impl, ["AC1"])
+    assert rep["mutation"] == fake and rep["passed"] is True  # report-only
+
+
+def test_the_gate_report_says_mutation_is_off_by_default(calc_repo):
+    r, base = calc_repo
+    head = commit(r, {"pkg/calc.py": CALC, "tests/test_calc.py": WEAK}, "head")
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["tests/test_calc.py::test_inside"]}],
+        "extra_tests": [],
+    }  # noqa: E501
+    rep = _run_gates(gates_cfg(enabled=False), r, base, head, impl, ["AC1"])
+    assert rep["mutation"]["ran"] is False and "off" in rep["mutation"]["skipped"]
+
+
+def mutmut_usable() -> bool:
+    """True only where the container's venv can actually run (its interpreter path exists)."""
+    try:
+        return subprocess.run([str(MUTMUT), "--version"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+needs_mutmut = pytest.mark.skipif(
+    not mutmut_usable(), reason="mutmut is installed in the container's .venv-mutation only"
+)
+
+
+ADD = "def add(a, b):\n    return a + b\n"
+WEAK_ADD = (
+    "from pkg.calc import add\n\n\ndef test_zero():\n    assert add(0, 0) == 0\n"  # + or - give 0
+)
+STRONG_ADD = "from pkg.calc import add\n\n\ndef test_sum():\n    assert add(2, 3) == 5\n"
+
+
+@needs_mutmut
+def test_real_mutmut_a_weak_test_lets_a_mutant_survive_and_a_strong_one_kills_it(calc_repo):
+    r, base = calc_repo
+    weak = commit(r, {"pkg/calc.py": ADD, "tests/test_calc.py": WEAK_ADD}, "weak")
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["tests/test_calc.py::test_zero"]}],
+        "extra_tests": [],
+    }  # noqa: E501
+    rep = _run_gates(gates_cfg(), r, base, weak, impl, ["AC1"])
+    m = rep["mutation"]
+    assert m["ran"] and m["engine"] == "mutmut" and m["survived"] == 1, m
+    assert rep["passed"] is True and m["blocking"] is False  # the weak suite still "passes"
+    s = m["survivors"][0]
+    assert s["file"] == "pkg/calc.py" and s["line"] == 2 and s["acs"] == ["AC1"]
+    assert s["original"] == "return a + b" and s["mutated"] == "return a - b"
+    assert m["survivors_by_ac"] == {"AC1": [s["mutant"]]} and m["uncovered_survivors"] == []
+    git(r, "checkout", "-q", "-b", "strong", base)
+    strong = commit(r, {"pkg/calc.py": ADD, "tests/test_calc.py": STRONG_ADD}, "strong")
+    impl2 = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["tests/test_calc.py::test_sum"]}],
+        "extra_tests": [],
+    }  # noqa: E501
+    rep2 = _run_gates(gates_cfg(), r, base, strong, impl2, ["AC1"])
+    assert rep2["mutation"]["survived"] == 0 and rep2["mutation"]["killed"] >= 1, rep2["mutation"]
+    assert gates.GIT_SAFE  # keep the import honest
+
+
+# ---- Stryker (JavaScript, Vitest) ----
+
+STRYKER_REPORT = {
+    "files": {
+        "src/chunk.js": {
+            "source": "export function chunk(items, size) {\n  if (size < 1) throw new RangeError('x');\n  const out = [];\n  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));\n  return out;\n}\n",
+            "mutants": [
+                {
+                    "id": "1",
+                    "mutatorName": "ConditionalExpression",
+                    "replacement": "false",
+                    "status": "Killed",
+                    "coveredBy": ["0"],
+                    "killedBy": ["0"],
+                    "location": {
+                        "start": {"line": 2, "column": 7},
+                        "end": {"line": 2, "column": 15},
+                    },
+                },
+                {
+                    "id": "2",
+                    "mutatorName": "EqualityOperator",
+                    "replacement": "size <= 1",
+                    "status": "Survived",
+                    "coveredBy": ["0", "1"],
+                    "location": {
+                        "start": {"line": 2, "column": 7},
+                        "end": {"line": 2, "column": 15},
+                    },
+                },
+                {
+                    "id": "3",
+                    "mutatorName": "ConditionalExpression",
+                    "replacement": "false",
+                    "status": "Survived",
+                    "coveredBy": ["1"],
+                    "location": {
+                        "start": {"line": 4, "column": 19},
+                        "end": {"line": 4, "column": 35},
+                    },
+                },
+                {
+                    "id": "4",
+                    "mutatorName": "ArithmeticOperator",
+                    "replacement": "i -= size",
+                    "status": "NoCoverage",
+                    "coveredBy": [],
+                    "location": {
+                        "start": {"line": 4, "column": 37},
+                        "end": {"line": 4, "column": 46},
+                    },
+                },
+                {
+                    "id": "5",
+                    "mutatorName": "EqualityOperator",
+                    "replacement": "x",
+                    "status": "Timeout",
+                    "coveredBy": ["0"],
+                    "location": {
+                        "start": {"line": 2, "column": 7},
+                        "end": {"line": 2, "column": 9},
+                    },
+                },
+                {
+                    "id": "6",
+                    "mutatorName": "StringLiteral",
+                    "replacement": '""',
+                    "status": "Survived",
+                    "coveredBy": ["0"],
+                    "location": {
+                        "start": {"line": 1, "column": 1},
+                        "end": {"line": 1, "column": 2},
+                    },
+                },
+            ],
+        }
+    },
+    "testFiles": {
+        "test/chunk.test.js": {
+            "tests": [{"id": "0", "name": "empty"}, {"id": "1", "name": "chunk even split"}]
+        }
+    },
+}  # noqa: E501
+JS_CFG = {"mutation": {"enabled": True, "engine": "stryker", "js_cmd": "stryker", "time_cap_s": 30}}
+JS_IMPL = {"ac_tests": [
+    {"ac": "AC1", "test_ids": ["test/chunk.test.js > empty"]},
+    {"ac": "AC2", "test_ids": ["test/chunk.test.js > chunk > even split"]},
+]}  # fmt: skip
+JS_CHANGED = {"src/chunk.js": {2, 3, 4, 5}, "test/chunk.test.js": {1, 2}}
+
+
+def fake_stryker(report=STRYKER_REPORT, code=0, write=True):
+    seen = {}
+
+    def run(command, cwd, timeout):
+        seen["command"], seen["config"] = command, (Path(cwd) / "stryker.config.json").read_text()
+        if write:
+            out = Path(cwd) / "reports" / "mutation"
+            out.mkdir(parents=True)
+            (out / "mutation.json").write_text(__import__("json").dumps(report))
+        return code, "done"
+
+    return run, seen
+
+
+def js_run(tmp_path, fake, cfg=JS_CFG, changed=JS_CHANGED):
+    return mutation.run_stryker(cfg, tmp_path, changed, JS_IMPL, fake, ["test/*"], is_test_file)
+
+
+def test_line_ranges_and_test_name_normalising():
+    assert mutation.line_ranges({2, 3, 4, 9}) == [(2, 4), (9, 9)]
+    assert mutation.line_ranges(set()) == []
+    assert mutation.norm_test("chunk > even split") == mutation.norm_test("chunk even split")
+
+
+def test_stryker_is_limited_to_the_changed_line_ranges_of_source_files(tmp_path):
+    fake, seen = fake_stryker()
+    js_run(tmp_path, fake)
+    cfg = __import__("json").loads(seen["config"])
+    assert cfg["mutate"] == ["src/chunk.js:2-5"] and cfg["testRunner"] == "vitest"
+    assert cfg["coverageAnalysis"] == "perTest" and seen["command"] == "stryker run"
+
+
+def test_stryker_report_counts_changed_lines_and_attributes_survivors(tmp_path):
+    fake, _ = fake_stryker()
+    rep = js_run(tmp_path, fake)
+    assert rep["engine"] == "stryker" and rep["blocking"] is False and rep["incomplete"] is False
+    assert (rep["killed"], rep["survived"], rep["timeout"], rep["no_tests"]) == (1, 2, 1, 1)
+    assert all(s["line"] in {2, 4} for s in rep["survivors"])  # the line-1 mutant is out of scope
+    first = next(s for s in rep["survivors"] if "EqualityOperator" in s["mutant"])
+    assert first["acs"] == ["AC1", "AC2"] and first["original"].startswith("if (size < 1)")
+    assert rep["survivors_by_ac"]["AC2"] == [s["mutant"] for s in rep["survivors"]]
+    assert rep["uncovered_survivors"] == []
+
+
+def test_stryker_without_a_report_is_an_error_or_an_incomplete_run(tmp_path):
+    fake, _ = fake_stryker(write=False)
+    assert "no report" in js_run(tmp_path, fake)["error"]
+    fake, _ = fake_stryker(write=False, code=124)
+    rep = js_run(tmp_path / "x" if (tmp_path / "x").mkdir() is None else tmp_path, fake)
+    assert rep["incomplete"] is True and rep["blocking"] is False
+
+
+def test_stryker_needs_js_source_changes_and_a_command(tmp_path):
+    fake, _ = fake_stryker()
+    assert js_run(tmp_path, fake, changed={"test/a.test.js": {1}})["ran"] is False
+    with pytest.raises(HarnessError, match="js_cmd"):
+        js_run(tmp_path, fake, cfg={"mutation": {"engine": "stryker"}})
+    out = gate_field(
+        {"mutation": {"enabled": True, "engine": "nope"}}, tmp_path, {}, {}, [], is_test_file
+    )
+    assert "unknown mutation engine" in out["error"]
+
+
+needs_stryker = pytest.mark.skipif(
+    not Path("/srv/lab/agent-harness/work/js-deps/node_modules/.bin/stryker").exists()
+    or not Path("/opt/hermes").exists(),
+    reason="Stryker is exercised inside the container (node 26), not on the host",
+)
+
+CHUNK = "export function chunk(items, size) {\n  const out = [];\n  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));\n  return out;\n}\n"
+WEAK_JS = 'import { expect, test } from "vitest";\nimport { chunk } from "../src/chunk.js";\ntest("empty", () => { expect(chunk([], 2)).toEqual([]); });\n'
+STRONG_JS = (
+    WEAK_JS + 'test("split", () => { expect(chunk([1, 2, 3], 2)).toEqual([[1, 2], [3]]); });\n'
+)
+
+
+DESCRIBED_JS = 'import { describe, expect, test } from "vitest";\nimport { chunk } from "../src/chunk.js";\ndescribe("chunk", () => { test("empty", () => { expect(chunk([], 2)).toEqual([]); }); });\n'
+
+
+def js_gates_cfg():
+    import tomllib
+
+    kit = Path(__file__).parent.parent
+    cfg = tomllib.loads((kit / "harness.toml").read_text())
+    overlay = tomllib.loads((kit / "eval" / "fixture-js" / "harness.js.toml").read_text())
+    for sec, vals in overlay.items():
+        cfg.setdefault(sec, {}).update(vals)
+    cfg["gates"] = {"cmd_timeout_s": 120, "require_trusted_main": False}
+    cfg["mutation"] = {**cfg["mutation"], "enabled": True, "time_cap_s": 240}
+    return cfg
+
+
+@needs_stryker
+def test_real_stryker_a_weak_js_test_lets_mutants_survive_and_a_strong_one_kills_more(tmp_path):
+    r = tmp_path / "jsrepo"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    pkg = (
+        Path(__file__).parent.parent / "eval" / "fixture-js" / "repo" / "package.json"
+    ).read_text()
+    base = commit(
+        r, {"package.json": pkg, ".gitignore": "node_modules/\nreports/\n.stryker-tmp/\n"}, "base"
+    )
+    commit(r, {"src/chunk.js": CHUNK, "test/chunk.test.js": WEAK_JS}, "weak")
+    weak = git(r, "rev-parse", "HEAD")
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["test/chunk.test.js > empty"]}],
+        "extra_tests": [],
+    }
+    rep = _run_gates(js_gates_cfg(), r, base, weak, impl, ["AC1"])
+    m = rep["mutation"]
+    assert m["ran"] and m["engine"] == "stryker" and m["survived"] + m["no_tests"] >= 1, m
+    assert rep["passed"] is True and m["blocking"] is False
+    git(r, "checkout", "-q", "-b", "strong", base)
+    strong = commit(r, {"src/chunk.js": CHUNK, "test/chunk.test.js": STRONG_JS}, "strong")
+    impl2 = {
+        "ac_tests": [
+            {"ac": "AC1", "test_ids": ["test/chunk.test.js > empty", "test/chunk.test.js > split"]}
+        ],
+        "extra_tests": [],
+    }
+    m2 = _run_gates(js_gates_cfg(), r, base, strong, impl2, ["AC1"])["mutation"]
+    assert m2["survived"] + m2["no_tests"] < m["survived"] + m["no_tests"], (m, m2)
+
+
+def test_stryker_mutants_it_never_ran_are_unknown_not_survivors(tmp_path):
+    report = __import__("copy").deepcopy(STRYKER_REPORT)
+    for mu in report["files"]["src/chunk.js"]["mutants"]:
+        if mu["status"] == "Survived":
+            mu["testsCompleted"] = 0  # covered, yet no test was run for it
+    fake, _ = fake_stryker(report)
+    rep = js_run(tmp_path, fake)
+    assert rep["survived"] == 0 and rep["unrun"] == 2 and rep["survivors"] == []
+    assert "describe()" in rep["warning"] and rep["blocking"] is False
+    fake, _ = fake_stryker()
+    assert (
+        js_run(tmp_path / "again" if (tmp_path / "again").mkdir() is None else tmp_path, fake)[
+            "warning"
+        ]
+        is None
+    )  # noqa: E501
+
+
+@needs_stryker
+def test_real_stryker_tests_inside_describe_are_reported_as_unrun_not_as_survivors(tmp_path):
+    r = tmp_path / "jsrepo"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    pkg = (
+        Path(__file__).parent.parent / "eval" / "fixture-js" / "repo" / "package.json"
+    ).read_text()
+    base = commit(
+        r, {"package.json": pkg, ".gitignore": "node_modules/\nreports/\n.stryker-tmp/\n"}, "base"
+    )
+    head = commit(r, {"src/chunk.js": CHUNK, "test/chunk.test.js": DESCRIBED_JS}, "described")
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["test/chunk.test.js > chunk > empty"]}],
+        "extra_tests": [],
+    }
+    m = _run_gates(js_gates_cfg(), r, base, head, impl, ["AC1"])["mutation"]
+    assert m["unrun"] >= 1 and m["warning"] and m["survived"] == 0, m

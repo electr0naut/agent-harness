@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import HarnessError
+from . import HarnessError, mutation
 
 DEFAULT_TIMEOUT_S = 600
 # Never run a hook or fsmonitor command that a repository's own .git/config or hooks dir names.
@@ -110,6 +110,26 @@ def changed_files(repo: Path, base: str, head: str) -> list[tuple[str, str]]:
         status = parts[0][0]
         rows.append((status, parts[-1]))
     return rows
+
+
+def changed_line_map(repo: Path, base: str, head: str) -> dict[str, set[int]]:
+    """{file: lines added or changed in head}, from `git diff -U0` hunk headers."""
+    out: dict[str, set[int]] = {}
+    current = None
+    for line in _git(
+        repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", base, head
+    ).splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            out.setdefault(current, set())
+        elif line.startswith("+++ "):
+            current = None  # a deleted file has no added lines
+        elif line.startswith("@@") and current:
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            if m:
+                start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+                out[current].update(range(start, start + count))
+    return out
 
 
 def is_test_file(path: str, globs: list[str]) -> bool:
@@ -266,6 +286,9 @@ def run_gates(
         typecheck = _step(commands.get("typecheck", ""), head_wt, timeout_s)
         p2p_cmd = commands.get("test_affected") or commands["test_full"]
         pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
+        mutation_field = mutation.gate_field(  # report-only: never changes `passed`
+            cfg, head_wt, changed_line_map(repo, base, head), implement, test_globs, is_test_file
+        )
 
     valid_set = set(valid)
     resolved_ids: dict[str, str] = {}
@@ -320,7 +343,7 @@ def run_gates(
         "typecheck": typecheck,
         "pass_to_pass": pass_to_pass,
         "critic_needed": bool(passes_on_base or over_budget or unmapped),
-        "mutation": {"skipped": "not built yet (M3 5.1 is out of scope for B0.2)"},
+        "mutation": mutation_field,
     }
 
 

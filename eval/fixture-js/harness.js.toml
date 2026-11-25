@@ -27,3 +27,6 @@ hidden_glob = "*.test.js"
 tests_dir = "test"
 count_regex = '^\s*(?:test|it)\('
 cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run --reporter=junit --outputFile={xml}"
+
+[mutation]
+engine = "stryker"

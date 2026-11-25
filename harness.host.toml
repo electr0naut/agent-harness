@@ -39,11 +39,16 @@ test_globs = ["tests/*"]
 max_per_ac = 3
 
 [mutation]
-tool = "builtin-python"
-max_mutants = 20
-max_per_line = 1
-timeout_s = 300
-min_risk = "medium"
+# D3: mutation testing on the changed lines, a report-only gate field (it never changes `passed`).
+# The gates run it inside the container with the mutmut installed in `.venv-mutation`.
+enabled = false
+# "mutmut" (Python) or "stryker" (JavaScript with Vitest); `js_cmd` runs from the worktree root.
+engine = "mutmut"
+cmd = "/srv/lab/agent-harness/.venv-mutation/bin/mutmut"
+js_cmd = "node_modules/.bin/stryker"
+mutant_timeout_ms = 20000
+time_cap_s = 300
+max_survivors_listed = 30
 
 [risk]
 # D2: risk tiers. Test-runner and dependency config (package.json, package-lock.json, vitest.config.*,
