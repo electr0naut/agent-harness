@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from harness import trusted
+from harness import risk, trusted
 from harness.gates import GIT_SAFE
 from harness.loader import Ticket, create_card, hermes_kanban, stage_body
 
@@ -166,7 +166,12 @@ def write_seeded_files() -> None:
     (REPO / "tests" / f"test_{MODULE}.py").write_text(TEST)
 
 
-def seed(key: str) -> None:
+def seed_ticket(key, title, text, acs, ac_tests, changed, write, labels=()):
+    """Branch harness/<key> from the trusted main with `write()`'s files, run files and cards.
+
+    `ac_tests` maps AC id to test ids. The operator plays triage, planner and implementer (their
+    cards are unassigned and completed at once); gatekeeper, reviewer and scribe are real.
+    """
     run = KIT / "work" / "runs" / key
     branch = f"harness/{key}"
     git("checkout", "-q", "main")
@@ -174,25 +179,27 @@ def seed(key: str) -> None:
     trusted.init_or_sync(REPO, KIT / "work")  # what the loader does: the host-only trusted main
     base = git("rev-parse", "main")
     git("checkout", "-q", "-B", branch, base)
-    write_seeded_files()
+    write()
     git("add", "-A")
-    git("commit", "-q", "-m", f"{key}: {TITLE.lower()}")
+    git("commit", "-q", "-m", f"{key}: {title.lower()}")
     head = git("rev-parse", "HEAD")
     git("checkout", "-q", "--detach")
     run.mkdir(parents=True, exist_ok=True)
-    for name, text in (("base.txt", base), ("branch.txt", branch), ("repo.txt", str(REPO))):
-        (run / name).write_text(text + "\n")
+    for name, body in (("base.txt", base), ("branch.txt", branch), ("repo.txt", str(REPO))):
+        (run / name).write_text(body + "\n")
     (run / "readiness.json").write_text(json.dumps({
         "ready": True, "missing": [], "questions_for_author": [],
-        "acceptance_criteria": [{"id": i, "text": t} for i, t in ACS],
+        "acceptance_criteria": [{"id": i, "text": t} for i, t in acs],
     }, indent=2) + "\n")  # fmt: skip
     (run / "implement.json").write_text(json.dumps({
-        "changed_files": [f"pricing/{MODULE}.py", f"tests/test_{MODULE}.py"],
-        "ac_tests": [{"ac": a, "test_ids": [f"tests/test_{MODULE}.py::{n}"]} for a, n in IDS.items()],
+        "changed_files": changed,
+        "ac_tests": [{"ac": a, "test_ids": ids} for a, ids in ac_tests.items()],
         "extra_tests": [], "modified_existing_tests": [], "notes": "seeded by the operator",
     }, indent=2) + "\n")  # fmt: skip
-    body = "\n".join(f"- {i}: {t}" for i, t in ACS)
-    t = Ticket(key, TITLE, 1, [], [], f"Add pricing/{MODULE}.py.\n\n{body}")
+    if labels:  # host-only, like the loader's record of ticket labels
+        risk.record_labels([Ticket(key, title, 1, [], list(labels), text)])
+    body = "\n".join(f"- {i}: {t}" for i, t in acs)
+    t = Ticket(key, title, 1, [], list(labels), f"{text}\n\n{body}")
     cdir = KIT / "work" / "cards" / key
     cdir.mkdir(parents=True, exist_ok=True)
     ids = {}
@@ -220,6 +227,14 @@ def seed(key: str) -> None:
             )
         prev = ids[stage]
     print(json.dumps({"key": key, "base": base, "head": head, "cards": ids}, indent=1))
+
+
+def seed(key: str) -> None:
+    seed_ticket(
+        key, TITLE, f"Add pricing/{MODULE}.py.", ACS,
+        {a: [f"tests/test_{MODULE}.py::{n}"] for a, n in IDS.items()},
+        [f"pricing/{MODULE}.py", f"tests/test_{MODULE}.py"], write_seeded_files,
+    )  # fmt: skip
 
 
 def rebug(key: str) -> None:
