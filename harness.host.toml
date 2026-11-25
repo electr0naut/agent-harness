@@ -150,5 +150,5 @@ host = true
 # D1: one automatic fix pass after a failed gate or a proven finding. Off until the reviewer approves
 # switching it on (it needs host = true above, so the retry gates run without a model).
 [fixloop]
-enabled = false
+enabled = true
 max_retries = 1
