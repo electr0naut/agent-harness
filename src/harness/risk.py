@@ -34,6 +34,17 @@ DEFAULT_HIGH_RISK_GLOBS = [
     "vitest.config.*",
     "conftest.py",
     "pyproject.toml",
+    # files that steer later agents or the build: a change here is a path into future tickets
+    "CLAUDE.md",
+    "AGENTS.md",
+    "SKILL.md",
+    ".claude/*",
+    ".gitlab-ci.yml",
+    ".github/*",
+    "Dockerfile",
+    "Dockerfile.*",
+    "Makefile",
+    "harness.toml",
 ]
 DEFAULT_LOW_RISK_GLOBS = ["docs/*", "*.md"]
 SERIOUS = ("critical", "high")

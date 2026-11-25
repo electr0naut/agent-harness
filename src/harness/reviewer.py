@@ -72,6 +72,23 @@ def changed_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
     return out
 
 
+def changed_paths(repo: Path, base: str, head: str) -> list[str]:
+    """Every path the diff touches, on both sides: a deleted file is listed, and a rename shows up
+    as the old name plus the new one (`--no-renames`). `changed_lines` only sees added lines."""
+    out = _git(
+        repo,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        base,
+        head,
+    )
+    return [p for p in out.split("\0") if p]
+
+
 def parse_json_objects(text: str) -> list[dict]:
     """Every top-level balanced {...} object in `text`, in order (prose around them is ignored)."""
     out: list[dict] = []
@@ -579,7 +596,7 @@ class Runner:
         refutations, proofs, skipped = {}, {}, []
         tier = risk.classify(
             self.cfg,
-            changed_lines(self.tr, base, self.sha),
+            changed_paths(self.tr, base, self.sha),
             risk.read_labels(self.trusted_root).get(key, []),
         )
         skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))

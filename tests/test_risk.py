@@ -178,3 +178,114 @@ def test_tiers_are_off_by_default_so_a_low_change_is_still_fully_reviewed(world)
     report = r.review("PRC-1", run)
     assert claude.refutes == 1 and report["risk"]["tier"] == "low"
     assert report["risk"]["refuter_skipped"] is False
+
+
+# ---- every path the diff touches (deletes and renames), and agent/CI files ----
+
+
+def git_repo(tmp_path):
+    import subprocess
+
+    r = tmp_path / "g"
+    r.mkdir()
+
+    def git(*a):
+        subprocess.run(
+            ["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@e.invalid", *a],
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    for name, text in {
+        "README.md": "a\n",
+        "conftest.py": "x = 1\n",
+        "vitest.config.js": "export default {}\n",
+        "src/a.py": "a = 1\n",
+    }.items():
+        (r / name).parent.mkdir(exist_ok=True)
+        (r / name).write_text(text)
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    return r, git
+
+
+def head_of(r):
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(r), "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_changed_paths_lists_deletes_and_both_sides_of_a_rename(tmp_path):
+    from harness.reviewer import changed_paths
+
+    r, git = git_repo(tmp_path)
+    base = head_of(r)
+    (r / "README.md").write_text("b\n")
+    (r / "conftest.py").unlink()
+    (r / "docs").mkdir()
+    (r / "vitest.config.js").rename(r / "docs" / "old.js")
+    git("add", "-A")
+    git("commit", "-q", "-m", "head")
+    paths = changed_paths(r, base, head_of(r))
+    assert sorted(paths) == ["README.md", "conftest.py", "docs/old.js", "vitest.config.js"]
+    assert risk.classify({}, paths, [])["tier"] == "high"
+
+
+def test_deleting_the_runner_config_beside_a_docs_change_is_high():
+    assert risk.classify({}, ["README.md", "conftest.py"], [])["tier"] == "high"
+
+
+def test_renaming_the_runner_config_into_docs_is_high():
+    paths = ["docs/old.js", "vitest.config.js"]  # --no-renames: both names appear
+    assert risk.classify({}, paths, [])["tier"] == "high"
+    assert risk.classify({}, ["docs/old.js"], [])["tier"] == "low"  # the new name alone looks docs
+
+
+def test_deleting_a_source_file_in_a_docs_ticket_is_not_low():
+    assert risk.classify({}, ["README.md", "src/a.py"], [])["tier"] == "standard"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "CLAUDE.md",
+        "sub/CLAUDE.md",
+        "AGENTS.md",
+        "SKILL.md",
+        ".claude/settings.json",
+        ".claude/skills/x/SKILL.md",
+        ".gitlab-ci.yml",
+        ".github/workflows/ci.yml",
+        "Dockerfile",
+        "docker/Dockerfile.lab",
+        "Makefile",
+        "harness.toml",
+    ],
+)
+def test_agent_instruction_and_build_files_are_high_even_though_md_is_low(path):
+    assert risk.classify({}, ["docs/a.md", path], [])["tier"] == "high"
+    assert risk.classify({}, [path], [])["tier"] == "high"
+
+
+def test_a_plain_markdown_file_is_still_low():
+    assert risk.classify({}, ["docs/guide.md", "NOTES.md"], [])["tier"] == "low"
+
+
+def test_review_classifies_a_deleted_file_by_its_old_path(world):
+    from test_reviewer import git
+
+    repo = world[1]
+    git(repo, "checkout", "-q", "harness/PRC-1")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "a.md").write_text("doc\n")
+    (repo / "calc.py").unlink()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "delete calc and add docs")
+    git(repo, "checkout", "-q", "--detach")
+    report, claude = review(world, [], high_risk_globs=["calc.py"], low_risk_globs=["docs/*"])
+    assert report["risk"]["tier"] == "high" and "calc.py" in report["risk"]["reason"]
+    report, _ = review(world, [], low_risk_globs=["docs/*"])
+    assert report["risk"]["tier"] == "standard"  # a deleted source file is not docs-only
