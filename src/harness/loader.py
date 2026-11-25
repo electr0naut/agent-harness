@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError
+from . import HarnessError, trusted
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
@@ -105,7 +105,9 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
             f"`git -C {repo} checkout -B harness/{t.key} <that sha>` (never a bare `checkout -b`: the "  # noqa: E501
             "current HEAD may be another ticket's branch); write the planned tests, then the code; "  # noqa: E501
             "run the project's lint and the planned tests; commit on that branch; finally run "
-            f"`git -C {repo} checkout --detach` so no branch stays checked out. "
+            f"`git -C {repo} checkout --detach` so no branch stays checked out. Never check out, merge "  # noqa: E501
+            "into, reset or otherwise change `main`. If you need code from another ticket, stop and "  # noqa: E501
+            "call kanban_block. "
             f"Write {run}/implement.json (schema {sch}/implement.json) and pass it as metadata. In "
             "`ac_tests` and `extra_tests` give each test as its full pytest node id, copied from "
             "`pytest --collect-only -q` (for example `tests/test_money.py::test_add`), never a bare function "  # noqa: E501
@@ -151,20 +153,13 @@ def load(
     kit: Path = KIT,
     dry_run: bool = False,
     notify_chat: str | None = None,
+    trusted_root: Path | None = None,
 ) -> dict[str, dict[str, str]]:
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}."""
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
-    if not dry_run:  # the gates and the runner trust `main` only at this sha, then what they set
-        sha = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "main"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if sha.returncode == 0:
-            (kit / "work").mkdir(parents=True, exist_ok=True)
-            (kit / "work" / "main-trusted.txt").write_text(sha.stdout.strip() + "\n")
+    if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
+        trusted.init_or_sync(repo, kit / "work", trusted_root)
     for t in order(tickets):
         tdir = cdir / t.key
         ids: dict[str, str] = {}

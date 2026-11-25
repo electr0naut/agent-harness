@@ -138,4 +138,5 @@ max_fix_loops = 3
 
 # Host reviewer runner only (harness.reviewer). Credentials stay on the host.
 [gates]
+require_trusted_main = true
 cmd_timeout_s = 600

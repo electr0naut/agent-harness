@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError
+from . import HarnessError, trusted
 from .gates import run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
@@ -214,9 +214,10 @@ def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, st
     return None, f"test failed with {first[:80]!r}, not an assertion"
 
 
-def advance_main(repo: Path, key: str, base: str, trusted: Path | None = None) -> None:
-    """Fast-forward local `main` to harness/<KEY> with no checkout and no merge commit."""
-    branch = f"harness/{key}"
+def advance_main(
+    repo: Path, key: str, base: str, work_dir: Path, trusted_root: Path | None = None
+) -> None:
+    """Approve `harness/<KEY>`: move the host-only trusted `main`, then mirror it into the work repo."""  # noqa: E501
     head_ref = subprocess.run(
         ["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"],
         capture_output=True,
@@ -225,29 +226,7 @@ def advance_main(repo: Path, key: str, base: str, trusted: Path | None = None) -
     ).stdout.strip()
     if head_ref == "refs/heads/main":
         raise HarnessError("main is checked out in the fixture repo; refusing to move it")
-    old = _git(repo, "rev-parse", "main").strip()
-    anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", "main", branch],
-        capture_output=True,
-        check=False,
-    )
-    if anc.returncode != 0:
-        raise HarnessError(
-            f"main ({old[:10]}) is not an ancestor of {branch}; not fast-forwardable"
-        )
-    if old != base:
-        raise HarnessError(
-            f"main ({old[:10]}) is not the ticket's base ({base[:10]}): main moved or the branch "
-            "was not built from it"
-        )
-    if trusted is not None and trusted.exists() and trusted.read_text().strip() != old:
-        raise HarnessError(
-            f"main ({old[:10]}) is not the last sha the harness approved "
-            f"({trusted.read_text().strip()[:10]}): main was changed outside the reviewer runner"
-        )
-    _git(repo, "update-ref", "refs/heads/main", branch, old)
-    if trusted is not None:
-        trusted.write_text(_git(repo, "rev-parse", "main").strip() + "\n")
+    trusted.approve(repo, work_dir, key, base, trusted_root)
 
 
 def _attempts_path(kit: Path) -> Path:
@@ -318,8 +297,16 @@ def decide(findings, refutations, proofs, cfg) -> dict:
 
 class Runner:
     def __init__(
-        self, cfg: dict, kanban: Kanban, find: Find, claude: Claude, repo: Path, kit: Path = KIT
+        self,
+        cfg: dict,
+        kanban: Kanban,
+        find: Find,
+        claude: Claude,
+        repo: Path,
+        kit: Path = KIT,
+        trusted_root: Path | None = None,
     ):
+        self.trusted_root = trusted_root
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
         self.repo, self.default_repo, self.kit = repo, repo, kit
         self.cost = 0.0
@@ -341,13 +328,16 @@ class Runner:
     def refute(self, f: dict, criteria: str) -> dict:
         schema = load_schema("refutations", self.kit)
         prompt = (
-            "You are a different reviewer. Try to REFUTE this finding using only the code shown. "
-            "Verdict: refuted, stands or unsure.\n\nAcceptance criteria:\n"
+            "You are a different reviewer. Try to REFUTE this finding. The repository is your working "  # noqa: E501
+            "directory: read the files the finding's file imports before you decide (a rule may be "  # noqa: E501
+            "enforced elsewhere). You can only read. Verdict: refuted, stands or unsure."
+            "\n\nAcceptance criteria:\n"
             + criteria
             + f"\n\nFinding: {json.dumps(f)}\n\nCode around the finding (head):\n"
             + excerpt(self.repo, self.head, f["file"], f["line"])
         )
-        res = self._claude(prompt, schema)
+        with worktree(self.repo, self.head, self.kit / "work" / "prove") as wt:
+            res = self._claude(prompt, schema, wt, ["Read"])  # reading executes nothing
         validate(res, schema)
         for r in res["refutations"]:
             if r["finding_id"] == f["id"]:
@@ -528,7 +518,7 @@ class Runner:
             return f"blocked {cid}"
         try:
             if self.head.startswith("harness/"):  # only pipeline branches may move main
-                advance_main(self.repo, key, self.base, self.kit / "work" / "main-trusted.txt")
+                advance_main(self.repo, key, self.base, self.kit / "work", self.trusted_root)
         except HarnessError as exc:
             self.kanban(
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]

@@ -146,13 +146,22 @@ def check_lineage(repo: Path, base: str, head: str, head_name: str) -> None:
 
 
 def check_trusted_main(cfg: dict, base: str) -> None:
-    """`main` may only have moved through the reviewer runner (it records every sha it sets)."""
+    """Early check: `base` must be the trusted main the host recorded (fails closed when required).
+
+    The container can write this copy, so the authoritative check is the host's `advance_main`.
+    """
+    if not cfg.get("gates", {}).get("require_trusted_main", False):
+        return
     work = cfg.get("project", {}).get("work_dir")
-    trusted = Path(work) / "main-trusted.txt" if work else None
-    if trusted is not None and trusted.exists() and trusted.read_text().strip() != base:
+    if not work:
+        raise HarnessError("require_trusted_main is set but project.work_dir is not")
+    copy = Path(work) / "trusted-main.txt"
+    if not copy.is_file():
+        raise HarnessError(f"{copy} is missing: cannot tell which main is trusted")
+    if copy.read_text().strip() != base:
         raise HarnessError(
-            f"base {base[:10]} is not the last main the harness approved "
-            f"({trusted.read_text().strip()[:10]}): main was changed outside the reviewer runner"
+            f"base {base[:10]} is not the trusted main ({copy.read_text().strip()[:10]}): main was "
+            "changed outside the reviewer runner"
         )
 
 

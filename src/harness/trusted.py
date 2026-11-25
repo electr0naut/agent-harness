@@ -1,0 +1,116 @@
+"""The trusted `main`: a bare repository on the host that the container cannot see.
+
+Workers can run any ordinary git command in the work repository, including on `main`, so the work
+repo's `main` proves nothing. The only `main` that counts is the one here, and only the host
+(loader, reviewer runner) writes it. Everything fails closed.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+from . import HarnessError
+
+TRUSTED_ROOT = Path.home() / ".local" / "state" / "agent-harness" / "trusted"
+COPY_NAME = "trusted-main.txt"  # a read-only hint for the gates (the container can see it)
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise HarnessError(f"git {' '.join(args)} failed in {repo}: {proc.stderr.strip()}")
+    return proc
+
+
+def trusted_repo(work_repo: Path, root: Path | None = None) -> Path:
+    return (root or TRUSTED_ROOT) / f"{work_repo.name}.git"
+
+
+def trusted_main(trusted: Path) -> str:
+    if not trusted.is_dir():
+        raise HarnessError(f"trusted repository {trusted} is missing; refusing to continue")
+    proc = _git(trusted, "rev-parse", "--verify", "refs/heads/main", check=False)
+    if proc.returncode != 0:
+        raise HarnessError(f"trusted repository {trusted} has no main")
+    return proc.stdout.strip()
+
+
+def write_copy(work_dir: Path, sha: str) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / COPY_NAME).write_text(sha + "\n")
+
+
+def sync_work_main(work_repo: Path, sha: str) -> None:
+    """Point the work repo's `main` at the trusted sha (workers start from it)."""
+    head = _git(work_repo, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
+    if head == "refs/heads/main":
+        raise HarnessError("main is checked out in the work repo; cannot reset it")
+    _git(work_repo, "update-ref", "refs/heads/main", sha)
+
+
+def init_or_sync(work_repo: Path, work_dir: Path, root: Path | None = None) -> str:
+    """At load time: create the trusted repo from the work repo's main, or reset the work repo to it."""  # noqa: E501
+    trusted = trusted_repo(work_repo, root)
+    work_main = _git(work_repo, "rev-parse", "main").stdout.strip()
+    if not trusted.exists():
+        trusted.parent.mkdir(parents=True, exist_ok=True)
+        _git(trusted.parent, "init", "-q", "--bare", "-b", "main", str(trusted))
+        _git(trusted, "fetch", "-q", "--no-tags", str(work_repo), "refs/heads/main:refs/heads/main")
+        sha = trusted_main(trusted)
+    else:
+        sha = trusted_main(trusted)
+        if work_main != sha:
+            _git(
+                trusted,
+                "fetch",
+                "-q",
+                "--no-tags",
+                str(work_repo),
+                "+refs/heads/main:refs/incoming/main",
+            )
+            ancestors = [
+                _git(trusted, "merge-base", "--is-ancestor", a, b, check=False).returncode == 0
+                for a, b in (("refs/incoming/main", sha), (sha, "refs/incoming/main"))
+            ]  # the work main is behind the trusted one, or a worker moved it ahead
+            if not any(ancestors):
+                raise HarnessError(
+                    f"the work repo's main ({work_main[:10]}) is unrelated to the trusted repo "
+                    f"({sha[:10]}). For a fresh run, delete {trusted} first."
+                )
+            sync_work_main(work_repo, sha)
+    write_copy(work_dir, sha)
+    return sha
+
+
+def approve(work_repo: Path, work_dir: Path, key: str, base: str, root: Path | None = None) -> None:
+    """Move the trusted main to harness/<key>, then mirror it into the work repo."""
+    trusted = trusted_repo(work_repo, root)
+    old = trusted_main(trusted)
+    if old != base:
+        raise HarnessError(
+            f"trusted main ({old[:10]}) is not the ticket's base ({base[:10]}): main moved, or the "
+            "branch was not built from it"
+        )
+    _git(
+        trusted,
+        "fetch",
+        "-q",
+        "--no-tags",
+        str(work_repo),
+        f"+refs/heads/harness/{key}:refs/incoming/{key}",
+    )  # noqa: E501
+    anc = _git(trusted, "merge-base", "--is-ancestor", old, f"refs/incoming/{key}", check=False)
+    if anc.returncode != 0:
+        raise HarnessError(
+            f"trusted main ({old[:10]}) is not an ancestor of harness/{key}; not fast-forwardable"
+        )
+    new = _git(trusted, "rev-parse", f"refs/incoming/{key}").stdout.strip()
+    _git(trusted, "update-ref", "refs/heads/main", new, old)
+    sync_work_main(work_repo, new)
+    write_copy(work_dir, new)
+
+
+def reset_for_tests(trusted: Path) -> None:  # pragma: no cover
+    shutil.rmtree(trusted, ignore_errors=True)

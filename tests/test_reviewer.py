@@ -8,10 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from harness import HarnessError, reviewer
+from harness import HarnessError, reviewer, trusted
 from harness.reviewer import (
     Runner,
-    advance_main,
     changed_lines,
     decide,
     filter_findings,
@@ -65,6 +64,7 @@ def world(tmp_path):
             "prove_cmd": PY + " -m pytest -q {{id}} --junitxml={xml}",
         },
     }
+    trusted.init_or_sync(repo, kit / "work", kit.parent / "trusted")
     return kit, repo, run, cfg
 
 
@@ -120,7 +120,11 @@ def runner(world, findings, **kw):
     kit, repo, run, cfg = world
     k = FakeKanban([{"id": "t_9", "title": "PRC-1 · reviewer"}])
     find = lambda prompt: "Here you go:\n" + json.dumps({"findings": findings}) + "\nDone."  # noqa: E731
-    return Runner(cfg, k, find, kw.get("claude") or fake_claude(), repo, kit), k, run
+    return (
+        Runner(cfg, k, find, kw.get("claude") or fake_claude(), repo, kit, kit.parent / "trusted"),
+        k,
+        run,
+    )
 
 
 def test_parse_json_object_ignores_prose_and_braces_in_strings():
@@ -321,16 +325,61 @@ def test_blocked_review_does_not_move_main(world):
     assert git(repo, "rev-parse", "main") == before
 
 
-def test_main_not_an_ancestor_blocks_the_card(world):
+def test_worker_commit_on_the_work_repos_main_changes_nothing_trusted(world):
     kit, repo, run, cfg = world
-    git(repo, "checkout", "-q", "main")
+    tr = kit.parent / "trusted" / "repo.git"
+    trusted_before = git(tr, "rev-parse", "main")
+    git(repo, "checkout", "-q", "main")  # a worker doing its own thing on main
     (repo / "other.txt").write_text("x")
     git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "diverge")
-    git(repo, "checkout", "-q", "harness/PRC-1")
+    git(repo, "commit", "-q", "-m", "worker was here")
+    git(repo, "checkout", "-q", "--detach", "harness/PRC-1")
+    assert git(tr, "rev-parse", "main") == trusted_before
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "completed t_9"
+    branch = git(repo, "rev-parse", "harness/PRC-1")
+    assert git(tr, "rev-parse", "main") == branch  # the trusted main moved over the ticket only
+    assert git(repo, "rev-parse", "main") == branch  # and the work repo was reset to it
+    assert (kit / "work" / "trusted-main.txt").read_text().strip() == branch
+
+
+def test_stale_base_blocks_and_trusted_main_stays(world):
+    kit, repo, run, cfg = world
+    tr = kit.parent / "trusted" / "repo.git"
+    git(repo, "checkout", "-q", "--detach", "main")
+    (repo / "z.txt").write_text("z")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "elsewhere")
+    git(tr, "fetch", "-q", str(repo), "HEAD:refs/heads/main")  # trusted main moved: base is stale
+    before = git(tr, "rev-parse", "main")
     r, k, _ = runner(world, [])
     assert r.run_once() == "blocked t_9"
-    assert "not an ancestor" in k.calls[-1][-1]
+    assert "not the ticket's base" in k.calls[-1][-1]
+    assert git(tr, "rev-parse", "main") == before
+
+
+def test_missing_trusted_repo_fails_closed(world):
+    kit, repo, run, cfg = world
+    shutil.rmtree(kit.parent / "trusted")
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "missing" in k.calls[-1][-1]
+
+
+def test_tickets_advance_the_trusted_main_in_order(world):
+    kit, repo, run, cfg = world
+    tr = kit.parent / "trusted" / "repo.git"
+    git(repo, "checkout", "-q", "--detach", "harness/PRC-1")
+    first = git(repo, "rev-parse", "HEAD")
+    trusted.approve(
+        repo, kit / "work", "PRC-1", git(repo, "rev-parse", "main"), kit.parent / "trusted"
+    )
+    git(repo, "checkout", "-q", "-B", "harness/PRC-2", first)
+    (repo / "two.txt").write_text("2")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "two")
+    trusted.approve(repo, kit / "work", "PRC-2", first, kit.parent / "trusted")
+    assert git(tr, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-2")
 
 
 def test_main_checked_out_is_refused(world):
@@ -388,7 +437,15 @@ def test_variant_card_title_and_repo_override(world, tmp_path):
     (var_run / "branch.txt").write_text("variant/B1\n")
     (var_run / "repo.txt").write_text(str(other))
     k = FakeKanban([{"id": "t_5", "title": "VAR-B1 · reviewer"}])
-    r = Runner(cfg, k, lambda p: json.dumps({"findings": []}), fake_claude(), repo, kit)
+    r = Runner(
+        cfg,
+        k,
+        lambda p: json.dumps({"findings": []}),
+        fake_claude(),
+        repo,
+        kit,
+        kit.parent / "trusted",
+    )
     assert r.run_once() == "completed t_5"
     assert r.repo == other and (var_run / "review.json").exists()
 
@@ -494,44 +551,16 @@ def test_did_not_raise_is_proof_but_bare_fail_is_not(tmp_path):
     assert proof_outcome(_junit(tmp_path, "Failed: boom"), "x")[0] is None
 
 
-def test_main_that_moved_since_the_base_blocks_without_moving(world):
-    kit, repo, run, cfg = world
-    (run / "base.txt").write_text("1" * 40 + "\n")  # a real-looking sha is not enough...
-    git(repo, "branch", "-f", "scratch", "harness/PRC-1")
-    # ...so point base.txt at a commit that exists but is not main
-    parent = git(repo, "rev-parse", "harness/PRC-1~1")
-    git(repo, "checkout", "-q", "-b", "side", "main")
-    (repo / "s.txt").write_text("s")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "side")
-    side = git(repo, "rev-parse", "HEAD")
-    git(repo, "checkout", "-q", "harness/PRC-1")
-    (run / "base.txt").write_text(side + "\n")
-    before = git(repo, "rev-parse", "main")
-    assert parent
-    r, k, _ = runner(world, [])
-    assert r.run_once() == "blocked t_9"
-    assert git(repo, "rev-parse", "main") == before
+def test_refuter_gets_read_only_tools_and_a_checkout_of_head(world):
+    seen = {}
+    inner = fake_claude()
 
+    def spy(prompt, schema, cwd, tools):
+        if "refutations" in schema["properties"]:
+            seen["tools"], seen["has_file"] = tools, (cwd / "calc.py").is_file()
+        return inner(prompt, schema, cwd, tools)
 
-def test_advance_main_requires_base_equal_to_main(world):
-    kit, repo, run, cfg = world
-    git(repo, "checkout", "-q", "--detach")
-    base = git(repo, "rev-parse", "main")
-    with pytest.raises(HarnessError, match="not the ticket's base"):
-        advance_main(repo, "PRC-1", "0" * 40)
-    advance_main(repo, "PRC-1", base)
-    assert git(repo, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-1")
-
-
-def test_advance_main_refuses_when_main_was_changed_outside_the_runner(world, tmp_path):
-    kit, repo, run, cfg = world
-    git(repo, "checkout", "-q", "--detach")
-    base = git(repo, "rev-parse", "main")
-    trusted = tmp_path / "main-trusted.txt"
-    trusted.write_text("b" * 40 + "\n")
-    with pytest.raises(HarnessError, match="outside the reviewer runner"):
-        advance_main(repo, "PRC-1", base, trusted)
-    trusted.write_text(base + "\n")
-    advance_main(repo, "PRC-1", base, trusted)
-    assert trusted.read_text().strip() == git(repo, "rev-parse", "main")
+    r, k, _ = runner(world, [FINDING], claude=spy)
+    r.head = "harness/PRC-1"
+    r.refute(FINDING, "AC1: x")
+    assert seen == {"tools": ["Read"], "has_file": True}

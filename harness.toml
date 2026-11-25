@@ -133,3 +133,6 @@ gates_before_review = false
 mutation = false
 test_budget = false
 max_fix_loops = 3
+
+[gates]
+require_trusted_main = true

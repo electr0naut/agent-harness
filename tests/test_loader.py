@@ -125,19 +125,41 @@ def test_implementer_card_uses_checkout_B_from_the_base_sha(tmp_path):
     assert "checkout -B harness/PRC-1 <that sha>" in body and "checkout --detach" in body
 
 
-def test_load_records_the_trusted_main(tmp_path):
+_REAL = load
+
+
+@pytest.fixture(autouse=True)
+def _no_trusted(request, monkeypatch):
+    if "creates_the_trusted" not in request.node.name:
+        monkeypatch.setattr("harness.loader.trusted.init_or_sync", lambda *a, **k: None)
+
+
+def test_load_creates_the_trusted_repo_and_resets_the_work_repo(tmp_path):
     import subprocess as sp
+
+    def g(repo, *a):
+        return sp.run(
+            ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid", *a],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
 
     repo = tmp_path / "r"
     repo.mkdir()
-    sp.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
-    sp.run(
-        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
-         "commit", "-q", "--allow-empty", "-m", "b"],
-        check=True,
-    )  # fmt: skip
-    load([ticket("PRC-1", 1)], FakeKanban(), repo, kit=tmp_path / "kit")
-    sha = sp.run(
-        ["git", "-C", str(repo), "rev-parse", "main"], capture_output=True, text=True
-    ).stdout.strip()
-    assert (tmp_path / "kit" / "work" / "main-trusted.txt").read_text().strip() == sha
+    g(repo, "init", "-q", "-b", "main")
+    g(repo, "commit", "-q", "--allow-empty", "-m", "b")
+    base = g(repo, "rev-parse", "main")
+    kit, root = tmp_path / "kit", tmp_path / "trusted"
+    real_load(kit, root, repo)
+    assert g(root / "r.git", "rev-parse", "main") == base
+    assert (kit / "work" / "trusted-main.txt").read_text().strip() == base
+    g(repo, "checkout", "-q", "--detach")
+    g(repo, "commit", "-q", "--allow-empty", "-m", "worker")  # a worker moves main: reset on load
+    g(repo, "branch", "-f", "main", "HEAD")
+    real_load(kit, root, repo)
+    assert g(repo, "rev-parse", "main") == base
+
+
+def real_load(kit, root, repo):
+    _REAL(  # noqa: SLF001
+        [ticket("PRC-1", 1)], FakeKanban(), repo, kit=kit, trusted_root=root
+    )
