@@ -140,9 +140,9 @@ max_fix_loops = 3
 [gates]
 require_trusted_main = true
 # The gates run inside the container as `hermes`, started by the host runner (gatekeeper.host).
-gates_cmd = "docker exec --user hermes hermes /srv/lab/agent-harness/.venv-container/bin/python -m harness.gates --config /srv/lab/agent-harness/harness.toml --repo {repo} --base {base} --head {head} --implement {implement} --acs {acs} --report {report}"
+gates_cmd = "docker exec --user hermes hermes /srv/lab/agent-harness/.venv-container/bin/python -m harness.gates --config /srv/lab/agent-harness/harness.toml --repo {repo} --base {base} --head {head} --branch {branch} --implement {implement} --acs {acs} --report {report}"
 cmd_timeout_s = 600
 
 # Set host = true only after `gatekeeper` is removed from kanban.dispatch_profiles (else both would work the card).
 [gatekeeper]
-host = false
+host = true

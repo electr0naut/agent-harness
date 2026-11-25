@@ -375,3 +375,27 @@ def test_base_that_is_not_the_trusted_main_fails_closed(repo, cfg, tmp_path):
     del cfg["project"]
     with pytest.raises(HarnessError, match="work_dir"):
         run_gates(*args)
+
+
+def test_sha_head_with_its_own_branch_name_is_accepted(repo, cfg):
+    """The host gatekeeper passes the validated sha as --head and the branch as --branch."""
+    r, base = repo
+    git(r, "checkout", "-q", "-b", "harness/PRC-5", base)
+    head = commit(r, {"tests/test_new.py": "def test_new():\n    assert True\n"}, "prc-5 work")
+    sha = git(r, "rev-parse", head).strip()
+    impl_map = impl(("AC1", ["tests/test_new.py::test_new"]))
+    with pytest.raises(HarnessError, match="stacked on another ticket"):
+        run_gates(cfg, r, base, sha, impl_map)  # without the branch name it looks stacked
+    rep = _run_gates(cfg, r, base, sha, impl_map, ["AC1"], branch="harness/PRC-5")
+    assert "passed" in rep  # no lineage error; the gates themselves judge the test
+
+
+def test_sha_head_still_fails_when_another_branch_has_the_commits(repo, cfg):
+    r, base = repo
+    git(r, "checkout", "-q", "-b", "harness/PRC-3", base)
+    commit(r, {"other.py": "x = 1\n"}, "prc-3 work")
+    git(r, "checkout", "-q", "-b", "harness/PRC-5")
+    head = commit(r, {"tests/test_new.py": "def test_new():\n    assert True\n"}, "prc-5 work")
+    sha = git(r, "rev-parse", head).strip()
+    with pytest.raises(HarnessError, match="stacked on another ticket"):
+        _run_gates(cfg, r, base, sha, impl(("AC1", ["x"])), ["AC1"], branch="harness/PRC-5")

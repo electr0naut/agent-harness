@@ -20,7 +20,7 @@ from .reviewer import KIT, RunFileError, Runner, attempts, read_run_files, save_
 _STAGE_RE = re.compile(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ")
 
 
-def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path) -> str:
+def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path, branch: str = "") -> str:
     template = cfg.get("gates", {}).get("gates_cmd")
     if not template:
         raise HarnessError("gates.gates_cmd is not set; refusing to run the gates on the host")
@@ -28,6 +28,7 @@ def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path) -> str
         repo=repo,
         base=base,
         head=head,
+        branch=branch,
         implement=run / "implement.json",
         acs=run / "readiness.json",
         report=run / "gates.json",
@@ -69,7 +70,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
         if base != tmain:
             raise RunFileError(f"base {base[:10]} is not the trusted main {tmain[:10]}")
         cmd = gates_command(
-            runner.cfg, repo, base, runner.sha, run
+            runner.cfg, repo, base, runner.sha, run, head
         )  # the validated commit, not the branch name
     except RunFileError as exc:
         runner.kanban(["block", cid, "--kind", "needs_input", f"gatekeeper runner: {exc}"])

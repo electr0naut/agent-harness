@@ -171,13 +171,16 @@ def check_trusted_main(cfg: dict, base: str) -> None:
         )
 
 
-def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
+def run_gates(
+    cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str],
+    branch: str | None = None,
+) -> dict:  # fmt: skip
     if not acs:
         raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
     commands = cfg["commands"]
     max_per_ac = int(cfg.get("tests", {}).get("max_per_ac", 3))
     timeout_s = int(cfg.get("gates", {}).get("cmd_timeout_s", DEFAULT_TIMEOUT_S))
-    head_name = head
+    head_name = branch or head  # the branch whose own commits are not "another ticket's"
     base = _git(repo, "rev-parse", base).strip()
     head = _git(repo, "rev-parse", head).strip()
     check_lineage(repo, base, head, head_name)
@@ -284,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo", required=True)
     ap.add_argument("--base", required=True)
     ap.add_argument("--head", default="HEAD")
+    ap.add_argument("--branch", help="the head's own branch name when --head is a sha")
     ap.add_argument("--implement", required=True)
     ap.add_argument("--acs", required=True, help="readiness.json from triage (source of truth)")
     ap.add_argument("--report")
@@ -293,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         implement = json.loads(Path(args.implement).read_text())
         readiness = json.loads(Path(args.acs).read_text())
         acs = [c["id"] for c in readiness["acceptance_criteria"]]
-        report = run_gates(cfg, Path(args.repo), args.base, args.head, implement, acs)
+        report = run_gates(cfg, Path(args.repo), args.base, args.head, implement, acs, args.branch)
     except (HarnessError, OSError, KeyError, ValueError) as exc:
         print(f"harness.gates error: {exc}", file=sys.stderr)
         return 2

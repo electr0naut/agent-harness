@@ -773,9 +773,10 @@ def test_gates_get_the_validated_sha_and_never_a_stale_report(world, monkeypatch
         return 2, "boom"
 
     monkeypatch.setattr(gk, "run_cmd", crash)
-    r.cfg["gates"]["gates_cmd"] = "echo {head} {report}"
+    r.cfg["gates"]["gates_cmd"] = "echo {head} {branch} {report}"
     assert run_gatekeeper_once(r) == "failed t_g"  # the old passing report was not used
     assert seen["report_existed"] is False and "complete" not in [c[0] for c in k.calls]
     sha = seen["cmd"].split()[1]
     assert sha == git(repo, "rev-parse", "harness/PRC-1")
     assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
+    assert seen["cmd"].split()[2] == "harness/PRC-1"  # the branch rides along for the lineage check
