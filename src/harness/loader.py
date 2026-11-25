@@ -155,6 +155,16 @@ def load(
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}."""
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
+    if not dry_run:  # the gates and the runner trust `main` only at this sha, then what they set
+        sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "main"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if sha.returncode == 0:
+            (kit / "work").mkdir(parents=True, exist_ok=True)
+            (kit / "work" / "main-trusted.txt").write_text(sha.stdout.strip() + "\n")
     for t in order(tickets):
         tdir = cdir / t.key
         ids: dict[str, str] = {}

@@ -123,3 +123,21 @@ def test_implementer_card_uses_checkout_B_from_the_base_sha(tmp_path):
     load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
     body = (tmp_path / "work" / "cards" / "PRC-1" / "implementer.md").read_text()
     assert "checkout -B harness/PRC-1 <that sha>" in body and "checkout --detach" in body
+
+
+def test_load_records_the_trusted_main(tmp_path):
+    import subprocess as sp
+
+    repo = tmp_path / "r"
+    repo.mkdir()
+    sp.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    sp.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
+         "commit", "-q", "--allow-empty", "-m", "b"],
+        check=True,
+    )  # fmt: skip
+    load([ticket("PRC-1", 1)], FakeKanban(), repo, kit=tmp_path / "kit")
+    sha = sp.run(
+        ["git", "-C", str(repo), "rev-parse", "main"], capture_output=True, text=True
+    ).stdout.strip()
+    assert (tmp_path / "kit" / "work" / "main-trusted.txt").read_text().strip() == sha

@@ -354,3 +354,19 @@ def test_head_not_descending_from_base_fails(repo, cfg):
     git(r, "checkout", "-q", "main")
     with pytest.raises(HarnessError, match="does not descend"):
         run_gates(cfg, r, later, base, impl(("AC1", ["x::y"])))
+
+
+def test_base_that_is_not_the_trusted_main_fails(repo, cfg, tmp_path):
+    r, base = repo
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "main-trusted.txt").write_text("a" * 40 + "\n")  # main moved outside the runner
+    cfg["project"] = {"work_dir": str(work)}
+    git(r, "checkout", "-q", "-b", "harness/PRC-5", base)
+    commit(r, {"tests/test_new.py": "def test_new():\n    assert True\n"}, "work")
+    with pytest.raises(HarnessError, match="outside the reviewer runner"):
+        run_gates(cfg, r, base, "harness/PRC-5", impl(("AC1", ["tests/test_new.py::test_new"])))
+    (work / "main-trusted.txt").write_text(base + "\n")
+    assert "passed" in run_gates(
+        cfg, r, base, "harness/PRC-5", impl(("AC1", ["tests/test_new.py::test_new"]))
+    )

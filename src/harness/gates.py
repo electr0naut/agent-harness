@@ -145,6 +145,17 @@ def check_lineage(repo: Path, base: str, head: str, head_name: str) -> None:
             )
 
 
+def check_trusted_main(cfg: dict, base: str) -> None:
+    """`main` may only have moved through the reviewer runner (it records every sha it sets)."""
+    work = cfg.get("project", {}).get("work_dir")
+    trusted = Path(work) / "main-trusted.txt" if work else None
+    if trusted is not None and trusted.exists() and trusted.read_text().strip() != base:
+        raise HarnessError(
+            f"base {base[:10]} is not the last main the harness approved "
+            f"({trusted.read_text().strip()[:10]}): main was changed outside the reviewer runner"
+        )
+
+
 def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
     if not acs:
         raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
@@ -155,6 +166,7 @@ def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs:
     base = _git(repo, "rev-parse", base).strip()
     head = _git(repo, "rev-parse", head).strip()
     check_lineage(repo, base, head, head_name)
+    check_trusted_main(cfg, base)
 
     changes = changed_files(repo, base, head)
     test_globs = commands.get("test_globs", ["tests/*"])

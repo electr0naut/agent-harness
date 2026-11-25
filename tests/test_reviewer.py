@@ -522,3 +522,16 @@ def test_advance_main_requires_base_equal_to_main(world):
         advance_main(repo, "PRC-1", "0" * 40)
     advance_main(repo, "PRC-1", base)
     assert git(repo, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-1")
+
+
+def test_advance_main_refuses_when_main_was_changed_outside_the_runner(world, tmp_path):
+    kit, repo, run, cfg = world
+    git(repo, "checkout", "-q", "--detach")
+    base = git(repo, "rev-parse", "main")
+    trusted = tmp_path / "main-trusted.txt"
+    trusted.write_text("b" * 40 + "\n")
+    with pytest.raises(HarnessError, match="outside the reviewer runner"):
+        advance_main(repo, "PRC-1", base, trusted)
+    trusted.write_text(base + "\n")
+    advance_main(repo, "PRC-1", base, trusted)
+    assert trusted.read_text().strip() == git(repo, "rev-parse", "main")

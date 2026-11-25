@@ -214,7 +214,7 @@ def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, st
     return None, f"test failed with {first[:80]!r}, not an assertion"
 
 
-def advance_main(repo: Path, key: str, base: str) -> None:
+def advance_main(repo: Path, key: str, base: str, trusted: Path | None = None) -> None:
     """Fast-forward local `main` to harness/<KEY> with no checkout and no merge commit."""
     branch = f"harness/{key}"
     head_ref = subprocess.run(
@@ -240,7 +240,14 @@ def advance_main(repo: Path, key: str, base: str) -> None:
             f"main ({old[:10]}) is not the ticket's base ({base[:10]}): main moved or the branch "
             "was not built from it"
         )
+    if trusted is not None and trusted.exists() and trusted.read_text().strip() != old:
+        raise HarnessError(
+            f"main ({old[:10]}) is not the last sha the harness approved "
+            f"({trusted.read_text().strip()[:10]}): main was changed outside the reviewer runner"
+        )
     _git(repo, "update-ref", "refs/heads/main", branch, old)
+    if trusted is not None:
+        trusted.write_text(_git(repo, "rev-parse", "main").strip() + "\n")
 
 
 def _attempts_path(kit: Path) -> Path:
@@ -521,7 +528,7 @@ class Runner:
             return f"blocked {cid}"
         try:
             if self.head.startswith("harness/"):  # only pipeline branches may move main
-                advance_main(self.repo, key, self.base)
+                advance_main(self.repo, key, self.base, self.kit / "work" / "main-trusted.txt")
         except HarnessError as exc:
             self.kanban(
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]
