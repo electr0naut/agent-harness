@@ -808,3 +808,28 @@ def test_dependencies_are_linked_only_into_the_clean_worktree(world, tmp_path):
     r.proof_command = spy_cmd
     assert r.prove(FINDING)["proven"] is True
     assert seen == {"scratch_has_deps": False, "clean_has_deps": True}
+
+
+def test_the_prover_prompt_names_the_projects_test_folder_and_id_format(world):
+    seen = {}
+    inner = fake_claude()
+
+    def spy(prompt, schema, cwd, tools):
+        if "refutations" not in schema["properties"]:
+            seen["prompt"] = prompt
+        return inner(prompt, schema, cwd, tools)
+
+    r, k, _ = runner(world, [], claude=spy)
+    r.attach(r.repo, "harness/PRC-1")
+    r.prove(FINDING)
+    assert "under tests/" in seen["prompt"] and "pytest node id" in seen["prompt"]  # the defaults
+    assert "tests/test_money.py::test_add" in seen["prompt"]
+    r.cfg["commands"].update(
+        test_dir="test/",
+        id_kind="Vitest test id",
+        id_example="test/a.test.js > g > x",
+        collect_display="vitest list",
+    )
+    r.prove(FINDING)
+    assert "under test/" in seen["prompt"] and "Vitest test id" in seen["prompt"]
+    assert "`vitest list`" in seen["prompt"] and "test/a.test.js > g > x" in seen["prompt"]

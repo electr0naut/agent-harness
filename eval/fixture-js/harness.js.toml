@@ -12,6 +12,7 @@ collect_regex = '^\S+ > .+'
 collect_display = "vitest list"
 id_example = "test/slug.test.js > slugify > lowercases"
 id_kind = "Vitest test id (file > suite > test)"
+test_dir = "test/"
 id_sep = " > "
 test_globs = ["test/*"]
 no_tests_exit_codes = []

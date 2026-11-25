@@ -539,10 +539,15 @@ class Runner:
         with worktree(
             self.tr, self.sha, prove_dir
         ) as scratch:  # no deps link: the prover can write here
+            c = self.cfg.get("commands", {})
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
-                "test style, in one new file under tests/. You cannot run it; it will be run for you. "  # noqa: E501
-                f"Finding: {json.dumps(f)}"
+                f"test style, in one new file under {c.get('test_dir', 'tests/')}. You cannot run it; "  # noqa: E501
+                "it will be run for you. Answer with test_file (the new file's path) and test_id: "  # noqa: E501
+                f"the full {c.get('id_kind', 'pytest node id')} of your test, exactly as "  # noqa: E501
+                f"`{c.get('collect_display', 'pytest --collect-only -q')}` would print it (for "  # noqa: E501
+                f"example `{c.get('id_example', 'tests/test_money.py::test_add')}`), not just its "  # noqa: E501
+                f"title. Finding: {json.dumps(f)}"
             )
             res = self._claude(prompt, schema, scratch, tools)
             validate(res, schema)
