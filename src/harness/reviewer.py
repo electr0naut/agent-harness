@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, fixloop, queue, trusted
+from . import HarnessError, fixloop, queue, risk, trusted
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
@@ -577,7 +577,13 @@ class Runner:
             found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
         )
         refutations, proofs, skipped = {}, {}, []
-        for f in kept:
+        tier = risk.classify(
+            self.cfg,
+            changed_lines(self.tr, base, self.sha),
+            risk.read_labels(self.trusted_root).get(key, []),
+        )
+        skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))
+        for f in [] if skip_refute else kept:
             try:
                 refutations[f["id"]] = self.refute(f, criteria)
             except BudgetError:
@@ -604,6 +610,7 @@ class Runner:
             "proofs": list(proofs.values()),
             "decision": decision,
             "skipped_budget": skipped,
+            "risk": {**tier, "refuter_skipped": skip_refute},
             "cost_usd": round(self.cost, 4),
         }
         for name in ("findings", "refutations", "proofs"):

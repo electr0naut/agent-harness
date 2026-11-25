@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError, queue, trusted
+from . import HarnessError, queue, risk, trusted
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
@@ -177,6 +177,7 @@ def load(
         trusted.init_or_sync(repo, kit / "work", trusted_root)
     if not dry_run:
         queue.write_queue(order(tickets, allow_external=True), trusted_root)
+        risk.record_labels(tickets, trusted_root)  # host-only: the review's tier reads them
     prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
     for t in order(tickets, allow_external=True):  # a blocker may already be on the board
         tdir = cdir / t.key
