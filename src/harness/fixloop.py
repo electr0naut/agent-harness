@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -28,15 +29,31 @@ from .trusted import TRUSTED_ROOT
 MAX_FEEDBACK_CHARS = 12000
 
 
+class StillBroken(HarnessError):
+    """A stored proof still fails (or cannot be run) on the retry's head."""
+
+
 def ledger_path(root: Path | None = None) -> Path:
     return (root or TRUSTED_ROOT).parent / "fix-ledger.json"
 
 
 def read_ledger(root: Path | None = None) -> list[dict]:
+    """Only a missing file is an empty ledger. Anything else (unreadable, corrupt) raises, so the
+    card blocks instead of every ticket getting its pass count reset."""
+    path = ledger_path(root)
     try:
-        return json.loads(ledger_path(root).read_text())
-    except (OSError, ValueError):
+        text = path.read_text()
+    except FileNotFoundError:
         return []
+    except OSError as exc:
+        raise HarnessError(f"fix ledger {path} is unreadable: {exc}") from exc
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise HarnessError(f"fix ledger {path} is corrupt: {exc}") from exc
+    if not isinstance(data, list):
+        raise HarnessError(f"fix ledger {path} is corrupt: not a list")
+    return data
 
 
 def write_ledger(entries: list[dict], root: Path | None = None) -> None:
@@ -45,6 +62,39 @@ def write_ledger(entries: list[dict], root: Path | None = None) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(entries, indent=1))
     os.replace(tmp, path)
+
+
+def proofs_dir(key: str, n: int, root: Path | None = None) -> Path:
+    """Host-only copies of the proof tests behind a review-triggered pass (never `work/runs`)."""
+    return (root or TRUSTED_ROOT).parent / "proofs" / key / str(n)
+
+
+def store_proofs(key: str, n: int, feedback: dict, root: Path | None = None) -> int:
+    d = proofs_dir(key, n, root)
+    d.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for item in feedback.get("proven", []):
+        t = item.get("proof_test") or {}
+        if not (t.get("test_file") and t.get("test_id") and t.get("test_source") is not None):
+            raise HarnessError("a proven finding has no stored proof test; refusing a fix pass")
+        (d / f"{count}.json").write_text(
+            json.dumps({**t, "finding_id": (item["finding"] or {}).get("id")})
+        )
+        count += 1
+    return count
+
+
+def load_proofs(entry: dict, root: Path | None = None) -> list[dict]:
+    """The stored proofs of a ledger entry; fewer than expected (or none) is an error."""
+    d = proofs_dir(entry["key"], entry["retry"], root)
+    want = int(entry.get("proofs_expected", 0))
+    found = []
+    for i in range(want):
+        try:
+            found.append(json.loads((d / f"{i}.json").read_text()))
+        except (OSError, ValueError) as exc:
+            raise StillBroken(f"stored proof {i} of {entry['key']} is missing: {exc}") from exc
+    return found
 
 
 def passes_used(key: str, root: Path | None = None) -> int:
@@ -119,7 +169,14 @@ def request_fix(
 ) -> bool:
     """Set up the one fix pass for `key`. False means: block as before (the caller does that)."""
     enabled, max_retries = settings(runner.cfg)
-    if not enabled or passes_used(key, root) >= max_retries:
+    if not enabled:
+        return False
+    try:
+        used = passes_used(key, root)
+    except HarnessError as exc:  # fail closed: no pass, the caller blocks as today
+        print(f"fix loop refused for {key}: {exc}", file=sys.stderr)
+        return False
+    if used >= max_retries:
         return False
     if not runner.cfg.get("gatekeeper", {}).get("host", False):
         return False  # the retry gates must be run by the host, not by a model
@@ -133,7 +190,7 @@ def request_fix(
     }
     if not all(old.values()) or cid not in old.values():
         return False
-    n = passes_used(key, root) + 1
+    n = used + 1
     run = runner.kit / "work" / "runs" / key
     entry = {
         "key": key,
@@ -143,8 +200,11 @@ def request_fix(
         "failed_card": cid,
         "head": getattr(runner, "sha", None),
         "feedback_file": str(run / f"fix-{n}.json"),
+        "proofs_expected": len(feedback.get("proven", [])) if trigger == "review" else 0,
     }
     write_ledger([*read_ledger(root), entry], root)  # first: a crash cannot grant a second pass
+    if trigger == "review":
+        store_proofs(key, n, feedback, root)
     for name in ("gates", "review"):  # keep the first run's reports; the retry writes new ones
         src = run / f"{name}.json"
         if src.exists():
@@ -182,10 +242,10 @@ def request_fix(
         runner.kanban(
             ["block", cid, "--kind", "transient", f"{key}: fix pass {n} requested ({trigger})"]
         )
-    except HarnessError:
-        pass
+    except HarnessError as exc:
+        print(f"could not block {cid} before archiving it: {exc}", file=sys.stderr)
     runner.kanban(["archive", cid])
     return True
 
 
-__all__ = ["request_fix", "gate_feedback", "review_feedback", "HarnessError"]
+__all__ = ["StillBroken", "gate_feedback", "request_fix", "review_feedback"]

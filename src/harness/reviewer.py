@@ -493,6 +493,37 @@ class Runner:
                     shutil.rmtree(xml.parent, ignore_errors=True)
         return {"finding_id": f["id"], "proven": proven, "note": why, "test_source": source, **res}
 
+    def recheck_stored_proofs(self, key: str) -> None:
+        """After a review-triggered fix pass, run the proof tests stored on the host against the new
+        head before the finder looks at it. Still failing, or not runnable, blocks: the finder is
+        not deterministic and the implementer may edit tests, so "found nothing" is not "fixed"."""
+        entries = [e for e in fixloop.read_ledger() if e["key"] == key and e["trigger"] == "review"]
+        schema_globs = self.cfg["commands"].get("test_globs", ["tests/*"])
+        timeout = int(self.cfg.get("gates", {}).get("cmd_timeout_s", 600))
+        prove_dir = self.kit / "work" / "prove"
+        types = tuple(self.cfg.get("review", {}).get("proof_failure_types", []))
+        for entry in entries:
+            for proof in fixloop.load_proofs(entry):
+                with worktree(self.tr, self.sha, prove_dir, deps_dir(self.cfg)) as clean:
+                    dest = safe_rel_path(clean, proof["test_file"], schema_globs)
+                    if dest is None:
+                        raise fixloop.StillBroken(f"stored proof {proof['test_id']}: bad path")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(proof["test_source"])
+                    xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
+                    try:
+                        subs = id_substitutions(self.cfg["commands"], proof["test_id"])
+                        run_cmd(self.proof_command(clean, xml), clean, timeout, subs)
+                        proven, why = proof_outcome(xml, "", types)
+                    finally:
+                        shutil.rmtree(xml.parent, ignore_errors=True)
+                if proven is not False:  # True: still failing; None: cannot tell
+                    state = "still fails" if proven else f"could not be run ({why})"
+                    raise fixloop.StillBroken(
+                        f"{key}: the proof test {proof['test_id']} for finding "
+                        f"{proof.get('finding_id')} {state} after the fix pass"
+                    )
+
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
         self.repo, self.head, base = read_run_files(run_dir, key, self.kit, self.default_repo)
@@ -510,6 +541,7 @@ class Runner:
             f"Review this diff against the acceptance criteria.\n\n{criteria}\n\nDiff:\n{diff}\n\n"
             f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
         )
+        self.recheck_stored_proofs(key)  # a proven bug stays proven until its test passes
         found = self.find_findings(prompt, find_schema, run_dir)
         kept, dropped = filter_findings(
             found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
@@ -592,7 +624,7 @@ class Runner:
         threading.Thread(target=beat, daemon=True).start()
         try:
             report = self.review(key, self.kit / "work" / "runs" / key)
-        except RunFileError as exc:
+        except (RunFileError, fixloop.StillBroken) as exc:
             stop.set()
             self.kanban(["block", cid, "--kind", "needs_input", f"reviewer runner: {exc}"])
             return f"blocked {cid}"
@@ -610,8 +642,12 @@ class Runner:
             f"{len(d['notes'])} notes, {len(report['skipped_budget'])} skipped for budget; "
             f"${report['cost_usd']}"
         )
-        if d["blocking"] and fixloop.request_fix(
-            self, key, cid, "review", fixloop.review_feedback(report), self.repo
+        if (
+            d["blocking"]
+            and not d["blocking_unproven"]
+            and fixloop.request_fix(
+                self, key, cid, "review", fixloop.review_feedback(report), self.repo
+            )
         ):
             return f"fix requested for {cid}"  # proven findings only; unproven never retry
         if d["blocking"] or d["blocking_unproven"]:

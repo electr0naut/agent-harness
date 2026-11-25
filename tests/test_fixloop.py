@@ -11,7 +11,7 @@ from test_reviewer import (  # noqa: F401 (world is a fixture)
     world,
 )
 
-from harness import HarnessError, fixloop
+from harness import HarnessError, fixloop, reviewer
 from harness.gatekeeper import run_gatekeeper_once
 from harness.reviewer import Runner
 
@@ -203,20 +203,128 @@ def test_unproven_findings_block_without_a_retry(world):
     assert fixloop.read_ledger() == [] and len(b.cards) == 4 and b.parents(b.old["scribe"])
 
 
-def test_a_pass_after_the_retry_completes_the_ticket_and_moves_main(world):
+PROOF_BODY = "from calc import half\n\n\ndef test_half():\n    assert half(3) == 1\n"
+
+
+def first_pass(world, board, body=PROOF_BODY):
+    """A proven finding (half(3) must be 1) sends one fix pass; returns the retry reviewer card."""
     enable(world[3])
-    kit, repo, run, cfg = world
+    board.cards[board.old["reviewer"]]["status"] = "ready"
+    r = review_runner(world, [FINDING], fake_claude(body=body), board)
+    assert r.run_once().startswith("fix requested")
+    new_rev = next(i for i, c in board.cards.items() if c["title"] == "PRC-1 · reviewer (fix 1)")
+    board.cards[new_rev]["status"] = "ready"
+    return new_rev
+
+
+def fix_branch(world, code):
+    """What the implementer's fix pass does: a new commit on harness/PRC-1."""
+    from test_reviewer import git
+
+    repo = world[1]
+    git(repo, "checkout", "-q", "harness/PRC-1")
+    (repo / "calc.py").write_text(code)
+    git(repo, "commit", "-qam", "fix")
+    git(repo, "checkout", "-q", "--detach")
+
+
+FIXED = "def div(a, b):\n    return a / b\n\ndef half(a):\n    return a // 2\n"
+
+
+def test_a_pass_after_the_retry_completes_the_ticket_and_moves_main(world):
+    b = Board()
+    new_rev = first_pass(world, b)
+    fix_branch(world, FIXED)  # the stored proof now passes
+    r2 = review_runner(world, [], fake_claude(), b)  # and the fresh finder finds nothing
+    assert r2.run_once() == f"completed {new_rev}"
+    assert b.cards[new_rev]["status"] == "done" and len(fixloop.read_ledger()) == 1
+
+
+def test_a_stored_proof_that_still_fails_blocks_even_when_the_finder_finds_nothing(world):
+    b = Board()
+    new_rev = first_pass(world, b)
+    # the implementer changed nothing that matters; the (non-deterministic) finder misses the bug
+    fix_branch(world, "def div(a, b):\n    return a / b\n\ndef half(a):\n    return a / 2  # ok\n")
+    out = review_runner(world, [], fake_claude(), b).run_once()
+    assert out == f"blocked {new_rev}"
+    blk = [c for c in b.calls if c[0] == "block" and c[1] == new_rev][-1]
+    assert "needs_input" in blk and "still fails" in blk[-1]
+    assert len(fixloop.read_ledger()) == 1 and "complete" not in [c[0] for c in b.calls[-5:]]
+
+
+def test_a_stored_proof_that_errors_blocks(world):
+    b = Board()
+    new_rev = first_pass(world, b)
+    fix_branch(world, "def div(a, b):\n    return a / b\n")  # half is gone: the proof cannot run
+    out = review_runner(world, [], fake_claude(), b).run_once()
+    assert out == f"blocked {new_rev}"
+    blk = [c for c in b.calls if c[0] == "block" and c[1] == new_rev][-1]
+    assert "could not be run" in blk[-1]
+
+
+def test_proofs_come_from_host_state_not_from_the_run_folder(world):
+    b = Board()
+    new_rev = first_pass(world, b)
+    (world[2] / "fix-1.json").write_text('{"feedback": {"proven": []}}')  # the container edits it
+    for f in (world[2]).glob("fix-*.json"):
+        f.write_text("{}")
+    fix_branch(world, "def div(a, b):\n    return a / b\n\ndef half(a):\n    return a / 2  # x\n")
+    assert review_runner(world, [], fake_claude(), b).run_once() == f"blocked {new_rev}"
+    stored = list(fixloop.proofs_dir("PRC-1", 1).glob("*.json"))
+    assert len(stored) == 1 and "half(3) == 1" in json.loads(stored[0].read_text())["test_source"]
+    assert world[0] not in fixloop.proofs_dir("PRC-1", 1).parents
+
+
+def test_missing_stored_proofs_block_the_retry(world):
+    import shutil
+
+    b = Board()
+    new_rev = first_pass(world, b)
+    shutil.rmtree(fixloop.proofs_dir("PRC-1", 1))
+    fix_branch(world, FIXED)
+    assert review_runner(world, [], fake_claude(), b).run_once() == f"blocked {new_rev}"
+
+
+def test_mixed_proven_and_unproven_findings_block_without_a_retry(world, monkeypatch):
+    enable(world[3])
     b = Board()
     b.cards[b.old["reviewer"]]["status"] = "ready"
-    r = review_runner(world, [FINDING], fake_claude(), b)
-    assert r.run_once().startswith("fix requested")
-    # the retry: the implementer fixed the branch, the new reviewer card finds nothing
-    new_rev = next(i for i, c in b.cards.items() if c["title"] == "PRC-1 · reviewer (fix 1)")
-    b.cards[new_rev]["status"] = "ready"
-    r2 = review_runner(world, [], fake_claude(), b)
-    assert r2.run_once() == f"completed {new_rev}"
-    assert b.cards[new_rev]["status"] == "done"
-    assert len(fixloop.read_ledger()) == 1
+    real = reviewer.decide
+
+    def mixed(*a, **kw):
+        d = real(*a, **kw)
+        return {**d, "blocking": ["F1"], "blocking_unproven": ["F2"]}
+
+    monkeypatch.setattr(reviewer, "decide", mixed)
+    out = review_runner(world, [FINDING], fake_claude(), b).run_once()
+    assert out == f"blocked {b.old['reviewer']}"
+    assert fixloop.read_ledger() == [] and len(b.cards) == 4
+
+
+def test_a_corrupt_or_unreadable_ledger_fails_closed_and_is_left_alone(world):
+    enable(world[3])
+    path = fixloop.ledger_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+    b = Board()
+    out = run_gatekeeper_once(gate_runner(world, b))
+    assert out == f"blocked {b.old['gatekeeper']}" and len(b.cards) == 4  # no pass, no cards
+    assert path.read_text() == "{not json"  # never rewritten
+    with pytest.raises(HarnessError, match="corrupt"):
+        fixloop.read_ledger()
+    path.write_text("[]")
+    path.chmod(0)
+    try:
+        if path.read_text:  # root can read a mode-0 file; then there is nothing to test
+            try:
+                path.read_text()
+                return
+            except OSError:
+                pass
+        with pytest.raises(HarnessError, match="unreadable"):
+            fixloop.read_ledger()
+    finally:
+        path.chmod(0o600)
 
 
 def test_a_second_proven_finding_blocks_as_today(world):
