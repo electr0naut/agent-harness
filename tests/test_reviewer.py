@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from harness import HarnessError, reviewer, trusted
+from harness.gatekeeper import failing_fields, gates_command, main_pass, run_gatekeeper_once
 from harness.reviewer import (
     Runner,
     changed_lines,
@@ -663,3 +664,97 @@ def test_copy_nofollow_copies_and_refuses_symlinks(tmp_path):
     (src / "tests").symlink_to(other)
     with pytest.raises(OSError):
         copy_nofollow(src, dst, "tests/test_a.py")
+
+
+# ---- deterministic gatekeeper ----
+STUB = (
+    "import json,sys\n"
+    "report, code = sys.argv[1], int(sys.argv[2])\n"
+    "rep = {'passed': code == 0, 'missing_acs': ['AC9'] if code == 1 else []}\n"
+    "json.dump(rep, open(report, 'w'))\n"
+    "sys.exit(code)\n"
+)
+
+
+def gate_runner(world, code, cards=None, **cfg_extra):
+    kit, repo, run, cfg = world
+    (kit / "stub.py").write_text(STUB)
+    cfg["gates"] = {
+        "gates_cmd": f"{PY} {kit}/stub.py {{report}} {code}",
+        "cmd_timeout_s": 30,
+        **cfg_extra,
+    }
+    for name in ("implement.json",):
+        (run / name).write_text("{}")
+    k = FakeKanban(cards if cards is not None else [{"id": "t_g", "title": "PRC-1 · gatekeeper"}])
+    return Runner(cfg, k, lambda p: "", lambda *a: ({}, 0.0), repo, kit, kit.parent / "trusted"), k
+
+
+def test_pass_fail_and_error_map_to_complete_block_and_transient(world):
+    r, k = gate_runner(world, 0)
+    assert run_gatekeeper_once(r) == "completed t_g"
+    done = [c for c in k.calls if c[0] == "complete"][0]
+    assert json.loads(done[done.index("--metadata") + 1])["passed"] is True
+
+    r, k = gate_runner(world, 1)
+    assert run_gatekeeper_once(r) == "blocked t_g"
+    blk = [c for c in k.calls if c[0] == "block"][0]
+    assert "needs_input" in blk and "missing_acs" in blk[-1]
+
+    r, k = gate_runner(world, 2)
+    (world[2] / "gates.json").unlink(missing_ok=True)
+    assert run_gatekeeper_once(r) == "failed t_g"
+    assert "transient" in [c for c in k.calls if c[0] == "block"][0]
+
+
+def test_missing_gates_cmd_fails_closed(world):
+    r, k = gate_runner(world, 0)
+    del r.cfg["gates"]["gates_cmd"]
+    assert run_gatekeeper_once(r) == "failed t_g"
+    assert not [c for c in k.calls if c[0] == "claim"]
+    with pytest.raises(HarnessError, match="gates_cmd"):
+        gates_command({}, world[1], "b", "h", world[2])
+
+
+def test_invalid_run_files_never_claim_the_card(world):
+    (world[2] / "repo.txt").write_text("/home/ubay\n")
+    r, k = gate_runner(world, 0)
+    assert run_gatekeeper_once(r) == "blocked t_g"
+    assert not [c for c in k.calls if c[0] == "claim"]
+    assert "repo.txt" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def test_stale_base_is_refused(world):
+    kit, repo, run, cfg = world
+    tr = kit.parent / "trusted" / "repo.git"
+    git(repo, "checkout", "-q", "--detach", "main")
+    (repo / "z.txt").write_text("z")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "elsewhere")
+    git(tr, "fetch", "-q", str(repo), "HEAD:refs/heads/main")  # trusted main moved
+    r, k = gate_runner(world, 0)
+    assert run_gatekeeper_once(r) == "blocked t_g"
+    assert "not the trusted main" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def test_gatekeeper_pass_only_runs_when_the_host_owns_the_stage(world):
+    r, k = gate_runner(world, 0, cards=[])
+    assert main_pass(r) == "idle"  # gatekeeper.host is off by default: only the reviewer is asked
+    assert not [c for c in k.calls if "gatekeeper" in c]
+    r.cfg["gatekeeper"] = {"host": True}
+    k.calls.clear()
+    k.cards = [{"id": "t_g", "title": "PRC-1 · gatekeeper"}]
+    assert main_pass(r).startswith("completed t_g")
+    assert any("gatekeeper" in c for c in k.calls[:1])  # gatekeeper first, then the reviewer
+
+
+def test_gatekeeper_attempt_is_not_repeated(world):
+    from harness.reviewer import save_attempts
+
+    r, k = gate_runner(world, 0)
+    save_attempts(r.kit, {"t_g": 1})
+    assert run_gatekeeper_once(r) == "gave up t_g"
+
+
+def test_failing_fields_names_the_failures():
+    assert "missing_acs" in failing_fields({"passed": False, "missing_acs": ["AC1"], "ok": []})

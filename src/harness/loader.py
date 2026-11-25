@@ -161,7 +161,7 @@ def load(
     if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
         trusted.init_or_sync(repo, kit / "work", trusted_root)
     if not dry_run:
-        queue.write_queue(kit, order(tickets, allow_external=True))
+        queue.write_queue(order(tickets, allow_external=True), trusted_root)
     prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
     for t in order(tickets, allow_external=True):  # a blocker may already be on the board
         tdir = cdir / t.key

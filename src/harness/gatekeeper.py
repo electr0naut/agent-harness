@@ -1,0 +1,134 @@
+"""Deterministic gatekeeper: the host runner runs the gates; no model touches the card.
+
+Same shape as the reviewer runner: take one ready `gatekeeper` card, claim it, validate the run
+files against the host-only trusted repo, run `harness.gates` inside the container
+(`gates.gates_cmd`, like `review.prove_cmd`; fails closed when unset), then complete the card with
+the report or block it.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from . import HarnessError, trusted
+from .gates import run_cmd
+from .reviewer import KIT, RunFileError, Runner, attempts, read_run_files, save_attempts
+
+_STAGE_RE = re.compile(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ")
+
+
+def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path) -> str:
+    template = cfg.get("gates", {}).get("gates_cmd")
+    if not template:
+        raise HarnessError("gates.gates_cmd is not set; refusing to run the gates on the host")
+    return template.format(
+        repo=repo,
+        base=base,
+        head=head,
+        implement=run / "implement.json",
+        acs=run / "readiness.json",
+        report=run / "gates.json",
+    )
+
+
+def failing_fields(report: dict) -> str:
+    keys = [k for k, v in report.items() if k != "passed" and v not in (True, [], {}, None, "")]
+    return ", ".join(f"{k}={json.dumps(report[k])[:120]}" for k in keys[:8]) or "see gates.json"
+
+
+def run_gatekeeper_once(runner: Runner) -> str:
+    cards = json.loads(
+        runner.kanban(["list", "--assignee", "gatekeeper", "--status", "ready", "--json"])
+    )
+    if not cards:
+        return "idle"
+    card = cards[0]
+    m = _STAGE_RE.match(card["title"])
+    if not m:
+        raise HarnessError(f"cannot read the ticket key from card title {card['title']!r}")
+    key, cid = m.group(1), card["id"]
+    seen = attempts(runner.kit)
+    if seen.get(cid, 0) >= 1:
+        runner.kanban(
+            ["block", cid, "--kind", "needs_input",
+             "gatekeeper runner: this card was already attempted once and did not finish"]
+        )  # fmt: skip
+        return f"gave up {cid}"
+    seen[cid] = seen.get(cid, 0) + 1
+    save_attempts(runner.kit, seen)
+    run = runner.kit / "work" / "runs" / key
+    try:  # nothing from the run folder is used before it is validated against the trusted repo
+        repo, head, base = read_run_files(run, key, runner.kit, runner.default_repo)
+        runner.attach(repo, head)
+        if not trusted.has_commit(runner.tr, base):
+            raise RunFileError("base.txt names a commit that is not in the repository")
+        tmain = trusted.trusted_main(runner.tr)
+        if base != tmain:
+            raise RunFileError(f"base {base[:10]} is not the trusted main {tmain[:10]}")
+        cmd = gates_command(runner.cfg, repo, base, head, run)
+    except RunFileError as exc:
+        runner.kanban(["block", cid, "--kind", "needs_input", f"gatekeeper runner: {exc}"])
+        return f"blocked {cid}"
+    except (HarnessError, OSError) as exc:
+        runner.kanban(["block", cid, "--kind", "transient", f"gatekeeper runner failed: {exc}"])
+        return f"failed {cid}"
+    runner.kanban(
+        ["claim", cid, "--ttl", str(runner.cfg.get("review", {}).get("claim_ttl_s", 1800))]
+    )
+    timeout = int(runner.cfg.get("gates", {}).get("cmd_timeout_s", 600))
+    try:
+        code, out = run_cmd(cmd, runner.kit, timeout)
+    except (HarnessError, subprocess.TimeoutExpired, OSError) as exc:
+        runner.kanban(["block", cid, "--kind", "transient", f"gatekeeper runner failed: {exc}"])
+        return f"failed {cid}"
+    seen = attempts(runner.kit)
+    seen.pop(cid, None)
+    save_attempts(runner.kit, seen)
+    report_path = run / "gates.json"
+    if code in (0, 1) and report_path.exists():
+        try:
+            report = json.loads(report_path.read_text())
+        except ValueError:
+            report = None
+        if report is not None:
+            if code == 0:
+                runner.kanban(
+                    ["complete", cid, "--summary", f"{key}: gates passed",
+                     "--metadata", json.dumps(report)]
+                )  # fmt: skip
+                return f"completed {cid}"
+            runner.kanban(
+                [
+                    "block",
+                    cid,
+                    "--kind",
+                    "needs_input",
+                    f"{key}: gates failed: {failing_fields(report)}",
+                ]
+            )
+            return f"blocked {cid}"
+    runner.kanban(
+        [
+            "block",
+            cid,
+            "--kind",
+            "transient",
+            f"gates exited {code} without a usable report: {out[-300:]}",
+        ]
+    )
+    return f"failed {cid}"
+
+
+def main_pass(runner: Runner) -> str:
+    """One pass: gatekeeper card first (if the host owns that stage), then the reviewer card."""
+    out = []
+    if runner.cfg.get("gatekeeper", {}).get("host", False):
+        out.append(run_gatekeeper_once(runner))
+    out.append(runner.run_once())
+    return "; ".join(out)
+
+
+__all__ = ["KIT", "main_pass", "run_gatekeeper_once", "gates_command"]

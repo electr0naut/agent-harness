@@ -22,7 +22,7 @@ def card(key, stage, status):
 
 
 def setup(tmp_path, tickets, cards, parents):
-    write_queue(tmp_path, tickets)
+    write_queue(tickets, tmp_path / "trusted")
     return Board(cards, parents)
 
 
@@ -42,7 +42,7 @@ def test_independent_later_ticket_proceeds_after_a_bounce(tmp_path):
         cards,
         {"C-3-triage": ["C-3-ticket", "B-2-scribe"]},
     )
-    log = relink_bounced(b, tmp_path)
+    log = relink_bounced(b, tmp_path / "trusted")
     assert ["unlink", "B-2-scribe", "C-3-triage"] in b.calls
     assert ["link", "A-1-scribe", "C-3-triage"] in b.calls
     assert len(log) == 1 and "B-2 bounced" in log[0]
@@ -54,16 +54,16 @@ def test_dependent_ticket_keeps_waiting(tmp_path):
         card("C-3", "triage", "todo"),
     ]  # fmt: skip
     b = setup(tmp_path, [T("B-2"), T("C-3", ["B-2"])], cards, {"C-3-triage": ["B-2-scribe"]})
-    assert relink_bounced(b, tmp_path) == []
+    assert relink_bounced(b, tmp_path / "trusted") == []
     assert not [c for c in b.calls if c[0] in ("link", "unlink")]
 
 
 def test_nothing_happens_without_a_bounce_or_a_queue(tmp_path):
-    assert relink_bounced(Board([], {}), tmp_path) == []  # no queue file
+    assert relink_bounced(Board([], {}), tmp_path / "trusted") == []  # no queue file
     cards = [
         card("A-1", "triage", "done"),
         card("A-1", "scribe", "todo"),
         card("B-2", "triage", "todo"),
     ]
     b = setup(tmp_path, [T("A-1"), T("B-2")], cards, {"B-2-triage": ["A-1-scribe"]})
-    assert relink_bounced(b, tmp_path) == []
+    assert relink_bounced(b, tmp_path / "trusted") == []

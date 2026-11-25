@@ -13,19 +13,26 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from .trusted import TRUSTED_ROOT
+
 Kanban = Callable[[list[str]], str]
 
 
-def write_queue(kit: Path, tickets) -> None:
-    d = kit / "work" / "cards"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "queue.json").write_text(
+def queue_path(root: Path | None = None) -> Path:
+    """The queue file lives next to the trusted repos, where the container cannot write it."""
+    return (root or TRUSTED_ROOT).parent / "queue.json"
+
+
+def write_queue(tickets, root: Path | None = None) -> None:
+    path = queue_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps([{"key": t.key, "blocked_by": list(t.blocked_by)} for t in tickets], indent=1)
     )
 
 
-def relink_bounced(kanban: Kanban, kit: Path) -> list[str]:
-    path = kit / "work" / "cards" / "queue.json"
+def relink_bounced(kanban: Kanban, root: Path | None = None) -> list[str]:
+    path = queue_path(root)
     if not path.exists():
         return []
     queue = json.loads(path.read_text())

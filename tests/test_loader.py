@@ -129,7 +129,8 @@ _REAL = load
 
 
 @pytest.fixture(autouse=True)
-def _no_trusted(request, monkeypatch):
+def _no_trusted(request, monkeypatch, tmp_path_factory):
+    monkeypatch.setattr("harness.queue.TRUSTED_ROOT", tmp_path_factory.mktemp("state") / "trusted")
     if "creates_the_trusted" not in request.node.name:
         monkeypatch.setattr("harness.loader.trusted.init_or_sync", lambda *a, **k: None)
 

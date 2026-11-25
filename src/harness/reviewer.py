@@ -722,11 +722,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
         try:  # a bounced ticket must not hold the queue; never let this stop the review
-            for line in queue.relink_bounced(hermes_kanban, KIT):
+            for line in queue.relink_bounced(hermes_kanban):
                 print(line)
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             print(f"queue relink skipped: {exc}", file=sys.stderr)
-        out = Runner(cfg, hermes_kanban, qwen_find, make_claude(cfg), Path(args.repo)).run_once()
+        from .gatekeeper import main_pass  # late import: gatekeeper builds on this module
+
+        out = main_pass(Runner(cfg, hermes_kanban, qwen_find, make_claude(cfg), Path(args.repo)))
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
         return 2
