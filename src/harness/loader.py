@@ -118,8 +118,8 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
             f"Read the base sha from {run}/base.txt with the file tool, then run exactly this one command "  # noqa: E501
             f"with the sha substituted: {kit}/.venv-container/bin/python -m harness.gates "
             f"--config {kit}/harness.toml --repo {repo} --base <sha> --head harness/{t.key} "
-            f"--implement {run}/implement.json --acs {run}/readiness.json --report {run}/gates.json . "  # noqa: E501
-            "Make no judgment calls. Read the report file and pass its JSON as metadata. If the exit code "  # noqa: E501
+            f"--implement {run}/implement.json --acs {run}/readiness.json --report {run}/gates.json"  # noqa: E501
+            " (the command ends at gates.json: no further argument). Make no judgment calls. Read the report file and pass its JSON as metadata. If the exit code "  # noqa: E501
             "is not 0, call kanban_block with the failing fields."
         ),
         "reviewer": ("Reserved for the host reviewer runner: do not work this card."),

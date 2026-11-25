@@ -163,3 +163,10 @@ def real_load(kit, root, repo):
     _REAL(  # noqa: SLF001
         [ticket("PRC-1", 1)], FakeKanban(), repo, kit=kit, trusted_root=root
     )
+
+
+def test_gatekeeper_command_has_no_stray_trailing_argument(tmp_path):
+    load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
+    body = (tmp_path / "work" / "cards" / "PRC-1" / "gatekeeper.md").read_text()
+    assert "gates.json ." not in body and " . " not in body
+    assert "--report " + str(tmp_path) in body or "--report" in body
