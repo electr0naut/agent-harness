@@ -214,7 +214,7 @@ def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, st
     return None, f"test failed with {first[:80]!r}, not an assertion"
 
 
-def advance_main(repo: Path, key: str) -> None:
+def advance_main(repo: Path, key: str, base: str) -> None:
     """Fast-forward local `main` to harness/<KEY> with no checkout and no merge commit."""
     branch = f"harness/{key}"
     head_ref = subprocess.run(
@@ -234,6 +234,11 @@ def advance_main(repo: Path, key: str) -> None:
     if anc.returncode != 0:
         raise HarnessError(
             f"main ({old[:10]}) is not an ancestor of {branch}; not fast-forwardable"
+        )
+    if old != base:
+        raise HarnessError(
+            f"main ({old[:10]}) is not the ticket's base ({base[:10]}): main moved or the branch "
+            "was not built from it"
         )
     _git(repo, "update-ref", "refs/heads/main", branch, old)
 
@@ -401,6 +406,7 @@ class Runner:
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
         self.repo, self.head, base = read_run_files(run_dir, key, self.kit, self.default_repo)
+        self.base = base
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         diff = _git(self.repo, "diff", "-U5", base, self.head)[:60000]
@@ -515,7 +521,7 @@ class Runner:
             return f"blocked {cid}"
         try:
             if self.head.startswith("harness/"):  # only pipeline branches may move main
-                advance_main(self.repo, key)
+                advance_main(self.repo, key, self.base)
         except HarnessError as exc:
             self.kanban(
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]

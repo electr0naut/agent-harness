@@ -11,6 +11,7 @@ import pytest
 from harness import HarnessError, reviewer
 from harness.reviewer import (
     Runner,
+    advance_main,
     changed_lines,
     decide,
     filter_findings,
@@ -491,3 +492,33 @@ def test_did_not_raise_is_proof_but_bare_fail_is_not(tmp_path):
     ok, why = proof_outcome(_junit(tmp_path, "Failed: DID NOT RAISE &lt;class ValueError&gt;"), "x")
     assert ok is True and "not raised" in why
     assert proof_outcome(_junit(tmp_path, "Failed: boom"), "x")[0] is None
+
+
+def test_main_that_moved_since_the_base_blocks_without_moving(world):
+    kit, repo, run, cfg = world
+    (run / "base.txt").write_text("1" * 40 + "\n")  # a real-looking sha is not enough...
+    git(repo, "branch", "-f", "scratch", "harness/PRC-1")
+    # ...so point base.txt at a commit that exists but is not main
+    parent = git(repo, "rev-parse", "harness/PRC-1~1")
+    git(repo, "checkout", "-q", "-b", "side", "main")
+    (repo / "s.txt").write_text("s")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "side")
+    side = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "harness/PRC-1")
+    (run / "base.txt").write_text(side + "\n")
+    before = git(repo, "rev-parse", "main")
+    assert parent
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert git(repo, "rev-parse", "main") == before
+
+
+def test_advance_main_requires_base_equal_to_main(world):
+    kit, repo, run, cfg = world
+    git(repo, "checkout", "-q", "--detach")
+    base = git(repo, "rev-parse", "main")
+    with pytest.raises(HarnessError, match="not the ticket's base"):
+        advance_main(repo, "PRC-1", "0" * 40)
+    advance_main(repo, "PRC-1", base)
+    assert git(repo, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-1")

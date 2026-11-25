@@ -322,3 +322,35 @@ def test_ambiguous_or_unknown_short_names_stay_strict(repo, cfg):
     rep = run_gates(cfg, r, base, head, impl(("AC1", ["test_same"]), ("AC2", ["test_nope"])))
     assert rep["resolved_ids"] == {}
     assert rep["missing_acs"] == ["AC1", "AC2"] and rep["passed"] is False
+
+
+def test_branch_stacked_on_another_ticket_fails(repo, cfg):
+    r, base = repo
+    git(r, "checkout", "-q", "-b", "harness/PRC-3")
+    commit(r, {"other.py": "x = 1\n"}, "prc-3 work")
+    git(r, "checkout", "-q", "-b", "harness/PRC-5")  # forked from the current HEAD, not main
+    head = commit(
+        r,
+        {"tests/test_new.py": "def test_new():\n    assert True\n"},
+        "prc-5 work",
+    )
+    with pytest.raises(HarnessError, match="stacked on another ticket"):
+        run_gates(cfg, r, base, "harness/PRC-5", impl(("AC1", ["tests/test_new.py::test_new"])))
+    assert head
+
+
+def test_branch_from_base_with_own_commits_only_is_accepted(repo, cfg):
+    r, base = repo
+    git(r, "checkout", "-q", "-b", "harness/PRC-5", base)
+    commit(r, {"tests/test_new.py": "def test_new():\n    assert False\n"}, "prc-5 work")
+    rep = run_gates(cfg, r, base, "harness/PRC-5", impl(("AC1", ["tests/test_new.py::test_new"])))
+    assert "passed" in rep  # no lineage error; the gates themselves judge the test
+
+
+def test_head_not_descending_from_base_fails(repo, cfg):
+    r, base = repo
+    git(r, "checkout", "-q", "-b", "harness/PRC-9")
+    later = commit(r, {"a.py": "a = 1\n"}, "later")
+    git(r, "checkout", "-q", "main")
+    with pytest.raises(HarnessError, match="does not descend"):
+        run_gates(cfg, r, later, base, impl(("AC1", ["x::y"])))

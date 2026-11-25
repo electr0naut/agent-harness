@@ -117,3 +117,9 @@ def test_notify_subscribes_every_stage_card_passively(tmp_path):
     k2 = FakeKanban()
     load([ticket("PRC-1", 1)], k2, Path("/repo"), kit=tmp_path / "b")
     assert not [c for c in k2.calls if c[0] == "notify-subscribe"]
+
+
+def test_implementer_card_uses_checkout_B_from_the_base_sha(tmp_path):
+    load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
+    body = (tmp_path / "work" / "cards" / "PRC-1" / "implementer.md").read_text()
+    assert "checkout -B harness/PRC-1 <that sha>" in body and "checkout --detach" in body

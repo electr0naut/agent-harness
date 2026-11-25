@@ -127,14 +127,34 @@ def resolve_id(raw: str, ids: list[str]) -> str | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def check_lineage(repo: Path, base: str, head: str, head_name: str) -> None:
+    """The branch must fork from `base` and carry no other ticket's commits."""
+    if _git(repo, "merge-base", base, head).strip() != base:
+        raise HarnessError(f"head {head[:10]} does not descend from base {base[:10]}")
+    own = head_name.removeprefix("refs/heads/")
+    for sha in _git(repo, "rev-list", f"{base}..{head}").split():
+        refs = _git(
+            repo, "for-each-ref", "--contains", sha, "--format=%(refname:short)",
+            "refs/heads/harness", "refs/heads/variant",
+        ).split()  # fmt: skip
+        others = [r for r in refs if r != own]
+        if others:
+            raise HarnessError(
+                f"commit {sha[:10]} is also on {', '.join(others)}: the branch is stacked on "
+                "another ticket's work"
+            )
+
+
 def run_gates(cfg: dict, repo: Path, base: str, head: str, implement: dict, acs: list[str]) -> dict:
     if not acs:
         raise HarnessError("no acceptance criteria given (--acs readiness.json has none)")
     commands = cfg["commands"]
     max_per_ac = int(cfg.get("tests", {}).get("max_per_ac", 3))
     timeout_s = int(cfg.get("gates", {}).get("cmd_timeout_s", DEFAULT_TIMEOUT_S))
+    head_name = head
     base = _git(repo, "rev-parse", base).strip()
     head = _git(repo, "rev-parse", head).strip()
+    check_lineage(repo, base, head, head_name)
 
     changes = changed_files(repo, base, head)
     test_globs = commands.get("test_globs", ["tests/*"])
