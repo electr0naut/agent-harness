@@ -589,3 +589,48 @@ def test_repo_code_in_the_work_repos_git_dir_never_runs_on_the_host(world, tmp_p
     k2.cards = [{"id": "t_10", "title": "PRC-1 · reviewer"}]
     assert r2.run_once() == "completed t_10"
     assert not list(tmp_path.glob("pwned.*"))
+
+
+SCHEMA_ECHO = (
+    '{"type": "object", "required": ["findings"], "properties": {"findings": {"type": "array"}}}'
+)
+
+
+def test_parse_json_objects_returns_all_top_level_objects():
+    from harness.reviewer import parse_json_objects
+
+    assert parse_json_objects('a {"x": {"y": 1}} b {"z": 2} {bad') == [{"x": {"y": 1}}, {"z": 2}]
+
+
+def test_finder_reply_with_the_schema_echoed_first_uses_the_real_answer(world):
+    kit, repo, run, cfg = world
+    replies = [SCHEMA_ECHO + '\nHere is my answer:\n{"findings": []}']
+    r, k, _ = runner(world, [])
+    r.find = lambda p: replies.pop(0)
+    assert r.run_once() == "completed t_9"
+    assert (run / "find-raw-1.txt").exists() and not (run / "find-raw-2.txt").exists()
+
+
+def test_invalid_reply_triggers_exactly_one_reask_then_blocks(world):
+    kit, repo, run, cfg = world
+    prompts = []
+
+    def find(p):
+        prompts.append(p)
+        return SCHEMA_ECHO
+
+    r, k, _ = runner(world, [])
+    r.find = find
+    assert r.run_once() == "failed t_9"  # blocked as transient, never "no findings"
+    assert len(prompts) == 2 and "rejected" in prompts[1]
+    assert (run / "find-raw-1.txt").read_text() == SCHEMA_ECHO
+    assert (run / "find-raw-2.txt").exists()
+    assert "transient" in k.calls[-1]
+
+
+def test_second_reply_can_succeed_after_a_bad_first(world):
+    kit, repo, run, cfg = world
+    replies = ["sorry, no JSON", '{"findings": []}']
+    r, k, _ = runner(world, [])
+    r.find = lambda p: replies.pop(0)
+    assert r.run_once() == "completed t_9"

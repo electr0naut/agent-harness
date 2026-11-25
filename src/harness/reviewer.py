@@ -71,12 +71,13 @@ def changed_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
     return out
 
 
-def parse_json_object(text: str) -> dict:
-    """First balanced {...} object in `text` (model output may carry prose around it)."""
-    start = text.find("{")
-    while start != -1:
-        depth, in_str, esc = 0, False, False
-        for i in range(start, len(text)):
+def parse_json_objects(text: str) -> list[dict]:
+    """Every top-level balanced {...} object in `text`, in order (prose around them is ignored)."""
+    out: list[dict] = []
+    pos = text.find("{")
+    while pos != -1:
+        depth, in_str, esc, end = 0, False, False, None
+        for i in range(pos, len(text)):
             ch = text[i]
             if in_str:
                 esc = (ch == "\\") and not esc
@@ -90,12 +91,28 @@ def parse_json_object(text: str) -> dict:
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    try:
-                        return json.loads(text[start : i + 1])
-                    except ValueError:
-                        break
-        start = text.find("{", start + 1)
-    raise HarnessError(f"no JSON object in model output: {text[:200]!r}")
+                    end = i
+                    break
+        obj = None
+        if end is not None:
+            try:
+                obj = json.loads(text[pos : end + 1])
+            except ValueError:
+                obj = None
+        if isinstance(obj, dict):
+            out.append(obj)
+            pos = text.find("{", end + 1)
+        else:
+            pos = text.find("{", pos + 1)
+    return out
+
+
+def parse_json_object(text: str) -> dict:
+    """First balanced {...} object in `text` (model output may carry prose around it)."""
+    objs = parse_json_objects(text)
+    if not objs:
+        raise HarnessError(f"no JSON object in model output: {text[:200]!r}")
+    return objs[0]
 
 
 def validate(value, schema: dict, path: str = "$") -> None:
@@ -336,6 +353,32 @@ class Runner:
             "counter_evidence": "",
         }
 
+    def find_findings(self, prompt: str, schema: dict, run_dir: Path) -> dict:
+        """Ask the finder; take the first object in the reply that validates. One re-ask, no more.
+
+        A malformed reply never means "no findings": if both replies fail, the card blocks.
+        Every raw reply is kept in the run folder.
+        """
+        error = ""
+        for n in (1, 2):
+            ask = prompt
+            if n == 2:
+                ask = (
+                    f"{prompt}\n\nYour previous reply was rejected: {error}. Reply with only the "
+                    "JSON object with the findings, no schema, no prose."
+                )
+            raw = self.find(ask)
+            (run_dir / f"find-raw-{n}.txt").write_text(raw)
+            error = "no JSON object in the reply"
+            for obj in parse_json_objects(raw):
+                try:
+                    validate(obj, schema)
+                except HarnessError as exc:
+                    error = str(exc)
+                    continue
+                return obj
+        raise HarnessError(f"the finder's reply is invalid after one re-ask: {error}")
+
     def attach(self, repo: Path, head: str) -> None:
         """Copy `head` into the trusted repo: the host never runs git in the work repo."""
         self.repo, self.head = repo, head
@@ -410,8 +453,7 @@ class Runner:
             f"Review this diff against the acceptance criteria.\n\n{criteria}\n\nDiff:\n{diff}\n\n"
             f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
         )
-        found = parse_json_object(self.find(prompt))
-        validate(found, find_schema)
+        found = self.find_findings(prompt, find_schema, run_dir)
         kept, dropped = filter_findings(
             found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
         )
