@@ -16,7 +16,9 @@ test_dir = "test/"
 id_sep = " > "
 test_globs = ["test/*"]
 no_tests_exit_codes = []
-deps_dir = "/srv/lab/agent-harness/work/js-deps/node_modules"
+# Not under work/: work/ stays worker-writable, and a worker that owns the parent folder can rename
+# even a root-owned dependency folder and put its own in its place.
+deps_dir = "/srv/lab/agent-harness/deps/js/node_modules"
 
 [review]
 prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run {{file}} -t {{name_re}} --reporter=junit --outputFile={xml}"

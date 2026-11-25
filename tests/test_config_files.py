@@ -51,3 +51,14 @@ def test_mutation_table_is_known_and_off(name):
     }
     # report-only; on in the container's harness.toml (where the gates run) since the D3 review
     assert m["enabled"] is (name == "harness.toml")
+
+
+def test_trusted_dependency_folders_do_not_live_under_the_worker_writable_work_folder():
+    """A worker owns work/ and its parent, so it could rename a root-owned folder in them."""
+    paths = []
+    for name in ("harness.toml", "harness.host.toml", "eval/fixture-js/harness.js.toml"):
+        paths.append(tomllib.loads((KIT / name).read_text()).get("commands", {}).get("deps_dir"))
+    paths = [p for p in paths if p]
+    assert paths, "the JS overlay must name its dependency folder"
+    for p in paths:
+        assert "/work/" not in p and p.startswith("/srv/lab/agent-harness/deps/"), p

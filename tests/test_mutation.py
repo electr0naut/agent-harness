@@ -474,7 +474,7 @@ def test_stryker_needs_js_source_changes_and_a_command(tmp_path):
 
 
 needs_stryker = pytest.mark.skipif(
-    not Path("/srv/lab/agent-harness/work/js-deps/node_modules/.bin/stryker").exists()
+    not Path("/srv/lab/agent-harness/deps/js/node_modules/.bin/stryker").exists()
     or not Path("/opt/hermes").exists(),
     reason="Stryker is exercised inside the container (node 26), not on the host",
 )
