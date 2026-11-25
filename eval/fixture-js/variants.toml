@@ -1,0 +1,10 @@
+[[variant]]
+id = "J1"
+kind = "bug"
+ticket = "JSN-2"
+file = "src/chunk.js"
+why = "Off by one: the last, shorter chunk is dropped."
+
+[[variant.edit]]
+find = "for (let i = 0; i < items.length; i += size)"
+replace = "for (let i = 0; i + size <= items.length; i += size)"

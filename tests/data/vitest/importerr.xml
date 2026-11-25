@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="0">
+    <testsuite name="test/importerr.test.js" timestamp="2026-11-25T20:50:03.830Z" hostname="ailab" tests="1" failures="1" errors="0" skipped="0" time="0">
+        <testcase classname="test/importerr.test.js" name="test/importerr.test.js" time="0">
+            <failure message="Cannot find module &apos;../src/missing.js&apos; imported from /srv/lab/agent-harness/work/jsproof/wt/test/importerr.test.js" type="Error">
+Error: Cannot find module &apos;../src/missing.js&apos; imported from /srv/lab/agent-harness/work/jsproof/wt/test/importerr.test.js
+ ❯ test/importerr.test.js:2:1
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { code: &apos;ERR_MODULE_NOT_FOUND&apos; }
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>

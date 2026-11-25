@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="0">
+    <testsuite name="test/syntax.test.js" timestamp="2026-11-25T20:50:02.945Z" hostname="ailab" tests="1" failures="1" errors="0" skipped="0" time="0">
+        <testcase classname="test/syntax.test.js" name="test/syntax.test.js" time="0">
+            <failure message="Parse failure: Parse failed with 1 error:
+Unexpected token
+1: import { test } from &quot;/@fs/srv/lab/agent-harness/work/js-deps/node_modules/vitest/dist/index.js&quot;;
+2: test(&quot;x&quot;, () =&gt; { const = ; });
+                           ^
+At file: /test/syntax.test.js:2:24" type="RolldownError">
+RolldownError: Parse failure: Parse failed with 1 error:
+Unexpected token
+1: import { test } from &quot;/@fs/srv/lab/agent-harness/work/js-deps/node_modules/vitest/dist/index.js&quot;;
+2: test(&quot;x&quot;, () =&gt; { const = ; });
+                           ^
+At file: /test/syntax.test.js:2:24
+  File: /test/syntax.test.js:2:24
+  1  |  import { test } from &quot;/@fs/srv/lab/agent-harness/work/js-deps/node_modules/vitest/dist/index.js&quot;;
+  2  |  test(&quot;x&quot;, () =&gt; { const = ; });
+     |                          ^
+  3  |  
+ ❯ error ../../js-deps/node_modules/rolldown/dist/shared/logs-DyTyzzWG.mjs:164:24
+ ❯ normalizeParseError ../../js-deps/node_modules/rolldown/dist/parse-ast-index.mjs:25:9
+ ❯ wrap ../../js-deps/node_modules/rolldown/dist/parse-ast-index.mjs:5:39
+ ❯ parseAstAsync ../../js-deps/node_modules/rolldown/dist/parse-ast-index.mjs:54:9
+ ❯ ssrTransformScript ../../js-deps/node_modules/vite/dist/node/chunks/node.js:16480:9
+ ❯ loadAndTransform ../../js-deps/node_modules/vite/dist/node/chunks/node.js:20146:64
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>

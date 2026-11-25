@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="0.005311718">
+    <testsuite name="test/assert.test.js" timestamp="2026-11-25T20:50:02.046Z" hostname="ailab" tests="1" failures="1" errors="0" skipped="0" time="0.005311718">
+        <testcase classname="test/assert.test.js" name="chunk &gt; keeps the short last chunk" time="0.004513559">
+            <failure message="expected [ [ 1, 2 ] ] to deeply equal [ [ 1, 2 ], [ 3 ] ]" type="AssertionError">
+AssertionError: expected [ [ 1, 2 ] ] to deeply equal [ [ 1, 2 ], [ 3 ] ]
+
+- Expected
++ Received
+
+  [
+    [
+      1,
+      2,
+    ],
+-   [
+-     3,
+-   ],
+  ]
+
+ ❯ test/assert.test.js:3:98
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>

@@ -25,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import HarnessError, queue, trusted
-from .gates import GIT_SAFE, run_cmd, worktree
+from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
 SCHEMA_DIR = KIT / "schemas"
@@ -235,16 +235,23 @@ def copy_nofollow(src_root: Path, dest_root: Path, rel: str) -> None:
 _FIRST_E = re.compile(r"^E\s+(\S.*)$", re.M)
 
 
-def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, str]:
+def proof_outcome(
+    xml_path: Path, finding_failure: str, failure_types: tuple[str, ...] = ()
+) -> tuple[bool | None, str]:
     """True only for a real assertion failure (or an exception the finding itself names).
 
     Errors (setup problems), NameError/ImportError in the test and the like give None.
+    `failure_types` are JUnit `type` values that are assertion failures for the runner in use
+    (`review.proof_failure_types`; Vitest reports `AssertionError`). Syntax errors, import errors
+    and timeouts have other types, so they never count.
     """
     try:
         root = ET.parse(xml_path).getroot()
     except (OSError, ET.ParseError) as exc:
         return None, f"no readable junit report: {exc}"
     cases = list(root.iter("testcase"))
+    if len(cases) > 1:  # runners that filter by name list the other tests as skipped
+        cases = [c for c in cases if c.find("skipped") is None]
     if len(cases) != 1:
         return None, f"expected one test case, saw {len(cases)}"
     case = cases[0]
@@ -256,6 +263,8 @@ def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, st
     text = (failure.get("message") or "") + "\n" + (failure.text or "")
     m = _FIRST_E.search(text)
     first = m.group(1) if m else (failure.get("message") or "")
+    if failure.get("type") in failure_types:
+        return True, f"{failure.get('type')}: assertion failed"
     if re.match(r"(assert\b|AssertionError)", first):
         return True, "assertion failed"
     if re.match(r"(Failed:\s*)?DID NOT RAISE\b", first):
@@ -448,7 +457,7 @@ class Runner:
         def none(res: dict, why: str) -> dict:
             return {"finding_id": f["id"], "proven": None, "note": why, **res}
 
-        with worktree(self.tr, self.sha, prove_dir) as scratch:
+        with worktree(self.tr, self.sha, prove_dir, deps_dir(self.cfg)) as scratch:
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
                 "test style, in one new file under tests/. You cannot run it; it will be run for you. "  # noqa: E501
@@ -459,9 +468,10 @@ class Runner:
             if res["could_not_prove_because"] or not res["test_id"]:
                 return none(res, "the prover could not write a failing test")
             tid, tfile = res["test_id"], res["test_file"]
-            if tid.startswith("-") or tid.split("::")[0] != tfile:
+            sep = self.cfg["commands"].get("id_sep", "::")
+            if tid.startswith("-") or tid.split(sep)[0] != tfile:
                 return none(res, "test_id does not belong to test_file")
-            with worktree(self.tr, self.sha, prove_dir) as clean:
+            with worktree(self.tr, self.sha, prove_dir, deps_dir(self.cfg)) as clean:
                 src = safe_rel_path(scratch, tfile, globs)
                 dest = safe_rel_path(clean, tfile, globs)
                 if src is None or dest is None or not src.is_file():
@@ -472,8 +482,10 @@ class Runner:
                     return none(res, f"could not copy the test safely: {exc.strerror}")
                 xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
                 try:
-                    run_cmd(self.proof_command(clean, xml), clean, timeout, {"id": tid})
-                    proven, why = proof_outcome(xml, f["failure"])
+                    subs = id_substitutions(self.cfg["commands"], tid)
+                    run_cmd(self.proof_command(clean, xml), clean, timeout, subs)
+                    types = tuple(self.cfg.get("review", {}).get("proof_failure_types", []))
+                    proven, why = proof_outcome(xml, f["failure"], types)
                 finally:
                     shutil.rmtree(xml.parent, ignore_errors=True)
         return {"finding_id": f["id"], "proven": proven, "note": why, **res}

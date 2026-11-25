@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="0.005001165">
+    <testsuite name="test/nodeassert.test.js" timestamp="2026-11-25T20:50:02.351Z" hostname="ailab" tests="1" failures="1" errors="0" skipped="0" time="0.005001165">
+        <testcase classname="test/nodeassert.test.js" name="node assert" time="0.004318795">
+            <failure message="Expected values to be strictly deep-equal:
++ actual - expected
+
+  [
+    [
+      1,
+      2
+    ],
+-   [
+-     3
+-   ]
+  ]
+" type="AssertionError">
+AssertionError: Expected values to be strictly deep-equal:
++ actual - expected
+
+  [
+    [
+      1,
+      2
+    ],
+-   [
+-     3
+-   ]
+  ]
+
+
+- Expected
++ Received
+
+  [
+    [
+      1,
+      2,
+    ],
+-   [
+-     3,
+-   ],
+  ]
+
+ ❯ test/nodeassert.test.js:4:36
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>

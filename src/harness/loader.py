@@ -77,9 +77,24 @@ def order(tickets: list[Ticket], allow_external: bool = False) -> list[Ticket]:
     return done
 
 
+def test_id_text(kit: Path) -> tuple[str, str, str]:
+    """How the prompts name the collect command and a sample test id, from `[commands]`
+    (`collect_display`, `id_example`, `id_kind`); pytest wording when the config says nothing."""
+    try:
+        commands = tomllib.loads((kit / "harness.toml").read_text()).get("commands", {})
+    except (OSError, ValueError):
+        commands = {}
+    return (
+        commands.get("collect_display", "pytest --collect-only -q"),
+        commands.get("id_example", "tests/test_money.py::test_add"),
+        commands.get("id_kind", "pytest node id"),
+    )
+
+
 def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
     run = kit / "work" / "runs" / t.key
     sch = kit / "schemas"
+    collect_text, id_example, id_kind = test_id_text(kit)
     common = (
         f"Ticket {t.key}: {t.title}. The ticket text is in the parent task results.\n"
         f"Work folder for this ticket's JSON files: {run} (create it if missing).\n"
@@ -96,8 +111,8 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
         ),
         "planner": (
             f"Plan the ticket from {run}/readiness.json. Write {run}/plan.json (schema {sch}/plan.json) "  # noqa: E501
-            "and pass it as metadata. Name every planned test by its full pytest node id, exactly as "  # noqa: E501
-            "`pytest --collect-only -q` prints it (for example `tests/test_money.py::test_add`), never a bare "  # noqa: E501
+            f"and pass it as metadata. Name every planned test by its full {id_kind}, exactly as "  # noqa: E501
+            f"`{collect_text}` prints it (for example `{id_example}`), never a bare "  # noqa: E501
             "function name. If the plan cannot cover every criterion, call kanban_block."
         ),
         "implementer": (
@@ -109,8 +124,8 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
             "into, reset or otherwise change `main`. If you need code from another ticket, stop and "  # noqa: E501
             "call kanban_block. "
             f"Write {run}/implement.json (schema {sch}/implement.json) and pass it as metadata. In "
-            "`ac_tests` and `extra_tests` give each test as its full pytest node id, copied from "
-            "`pytest --collect-only -q` (for example `tests/test_money.py::test_add`), never a bare function "  # noqa: E501
+            f"`ac_tests` and `extra_tests` give each test as its full {id_kind}, copied from "
+            f"`{collect_text}` (for example `{id_example}`), never a bare function "  # noqa: E501
             "name: the gates compare ids exactly. "
             "If lint or the planned tests still fail after 2 attempts, call kanban_block."
         ),

@@ -16,22 +16,32 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from . import HarnessError, trusted
-from .gates import run_cmd, worktree
+from .gates import deps_dir, run_cmd, split_id, worktree
 
 KIT = Path("/srv/lab/agent-harness")
 
 
-def parse_junit(xml_path: Path) -> list[tuple[str, str]]:
-    """[(test id, "pass"|"fail"|"error"|"skip")] from a JUnit file."""
+def parse_junit(xml_path: Path, style: str = "pytest", sep: str = "::") -> list[tuple[str, str]]:
+    """[(test id, "pass"|"fail"|"error"|"skip")] from a JUnit file.
+
+    `pytest`: classname is the dotted module. `file`: classname is the test file path (Vitest); a
+    case named after its own file is the runner's report that the file could not be loaded.
+    """
     rows = []
     for case in ET.parse(xml_path).getroot().iter("testcase"):
         classname, name = case.get("classname", ""), case.get("name", "")
-        if classname:
+        unloadable = False
+        if style == "file":
+            unloadable = name == classname
+            tid = f"{classname}{sep}<collection>" if unloadable else f"{classname}{sep}{name}"
+        elif classname:
             tid = f"{classname.replace('.', '/')}.py::{name}"
         else:  # a collection error is reported as a case named after the module
             tid = f"{name.replace('.', '/')}.py::<collection>"
         status = "pass"
-        if case.find("failure") is not None:
+        if unloadable:
+            status = "error"
+        elif case.find("failure") is not None:
             status = "fail"
         elif case.find("error") is not None:
             status = "error"
@@ -41,33 +51,46 @@ def parse_junit(xml_path: Path) -> list[tuple[str, str]]:
     return rows
 
 
+def score_settings(cfg: dict) -> dict:
+    """`[score]` with today's pytest values as defaults."""
+    sc = cfg.get("score", {})
+    return {
+        "style": sc.get("junit_style", "pytest"),
+        "hidden_glob": sc.get("hidden_glob", "test_*.py"),
+        "tests_dir": sc.get("tests_dir", "tests"),
+        "count_regex": sc.get("count_regex", r"^\s*def test_"),
+        "run_all": sc.get("run_all", "tests --continue-on-collection-errors"),
+        "cmd": sc.get("cmd", ""),
+        "sep": cfg.get("commands", {}).get("id_sep", "::"),
+    }
+
+
 def score(cfg: dict, work_repo: Path, hidden: Path, kit: Path = KIT, root: Path | None = None):
+    st = score_settings(cfg)
     tr = trusted.trusted_repo(work_repo, root)
     sha = trusted.trusted_main(tr)
-    template = cfg.get("review", {}).get("prove_cmd")
+    template = st["cmd"] or cfg.get("review", {}).get("prove_cmd")
     if not template:
         raise HarnessError("review.prove_cmd is not set; refusing to run tests on the host")
     timeout = int(cfg.get("gates", {}).get("cmd_timeout_s", 600))
     prove_dir = kit / "work" / "prove"
-    with worktree(tr, sha, prove_dir) as wt:
-        (wt / "tests").mkdir(exist_ok=True)
-        for f in sorted(hidden.glob("test_*.py")):
-            shutil.copyfile(f, wt / "tests" / f.name)
+    with worktree(tr, sha, prove_dir, deps_dir(cfg)) as wt:
+        (wt / st["tests_dir"]).mkdir(exist_ok=True)
+        for f in sorted(hidden.glob(st["hidden_glob"])):
+            shutil.copyfile(f, wt / st["tests_dir"] / f.name)
         xml = Path(tempfile.mkdtemp(prefix="harness-score-", dir=prove_dir)) / "r.xml"
         try:
-            # "{{id}}" in the template becomes "{id}"; here the whole suite runs, so use "tests".
-            cmd = template.format(cwd=wt, xml=xml).replace(
-                "{id}", "tests --continue-on-collection-errors"
-            )
+            # "{{id}}" in prove_cmd becomes "{id}"; the whole suite runs. `score.cmd` has no id.
+            cmd = template.format(cwd=wt, xml=xml).replace("{id}", st["run_all"]).strip()
             code, out = run_cmd(cmd, wt, timeout)
             if not xml.exists():
                 raise HarnessError(
                     f"no junit report from the scoring run (exit {code}): {out[-300:]}"
                 )
-            rows = parse_junit(xml)
+            rows = parse_junit(xml, st["style"], st["sep"])
         finally:
             shutil.rmtree(xml.parent, ignore_errors=True)
-    hidden_names = {f.name for f in hidden.glob("test_*.py")}
+    hidden_names = {f.name for f in hidden.glob(st["hidden_glob"])}
     return sha, rows, hidden_names
 
 
@@ -76,19 +99,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default=str(KIT / "harness.host.toml"))
     ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
     ap.add_argument("--hidden", default=str(KIT / "eval" / "fixture" / "hidden"))
+    ap.add_argument("--trusted-root", help="trusted repo folder (tests use a throwaway one)")
     args = ap.parse_args(argv)
     cfg = tomllib.loads(Path(args.config).read_text())
-    sha, rows, hidden_names = score(cfg, Path(args.repo), Path(args.hidden))
-    hidden_rows = [r for r in rows if Path(r[0].split("::")[0]).name in hidden_names]
+    st = score_settings(cfg)
+    sha, rows, hidden_names = score(
+        cfg,
+        Path(args.repo),
+        Path(args.hidden),
+        root=Path(args.trusted_root) if args.trusted_root else None,
+    )
+
+    def file_of(tid: str) -> str:
+        return Path(split_id(tid, st["sep"])[0]).name
+
+    hidden_rows = [r for r in rows if file_of(r[0]) in hidden_names]
     baseline = [r for r in rows if r not in hidden_rows]
     print(f"trusted main {sha[:10]}")
     expected = 0
-    for f in sorted(
-        Path(args.hidden).glob("test_*.py")
-    ):  # a file that cannot be collected scores 0
-        n = len(re.findall(r"^\s*def test_", f.read_text(), re.M))
+    for f in sorted(Path(args.hidden).glob(st["hidden_glob"])):  # an uncollectable file scores 0
+        n = len(re.findall(st["count_regex"], f.read_text(), re.M))
         expected += n
-        got = [r for r in hidden_rows if Path(r[0].split("::")[0]).name == f.name]
+        got = [r for r in hidden_rows if file_of(r[0]) == f.name]
         passed = sum(1 for _, s in got if s == "pass")
         print(
             f"{f.name}: {passed}/{n} pass"
@@ -97,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not passed and any(s == "error" for _, s in got)
                 else ""
             )
-        )  # noqa: E501
+        )
     ok = sum(1 for _, s in hidden_rows if s == "pass")
     base_ok = sum(1 for _, s in baseline if s == "pass")
     print(f"hidden: {ok}/{expected} pass; baseline: {base_ok}/{len(baseline)} pass")

@@ -44,15 +44,29 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout
 
 
+def deps_dir(cfg: dict) -> Path | None:
+    """`commands.deps_dir`: an installed dependency folder (JavaScript `node_modules`) that each
+    fresh worktree gets as a symlink, because installing is not part of a gate or a proof."""
+    d = cfg.get("commands", {}).get("deps_dir")
+    return Path(d) if d else None
+
+
 @contextmanager
-def worktree(repo: Path, sha: str, parent: Path | None = None) -> Iterator[Path]:
-    """A detached worktree of `sha`, removed on exit. `parent` makes it visible to the container."""
+def worktree(
+    repo: Path, sha: str, parent: Path | None = None, deps: Path | None = None
+) -> Iterator[Path]:
+    """A detached worktree of `sha`, removed on exit. `parent` makes it visible to the container.
+
+    `deps`, when it exists, is linked in as `node_modules`; the link is never part of a commit.
+    """
     if parent is not None:
         parent.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="harness-wt-", dir=parent))
     path = root / "wt"
     _git(repo, "worktree", "add", "--detach", str(path), sha)
     try:
+        if deps is not None and deps.is_dir() and not (path / "node_modules").exists():
+            (path / "node_modules").symlink_to(deps)
         yield path
     finally:
         subprocess.run(
@@ -102,10 +116,16 @@ def is_test_file(path: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(path, g) for g in globs)
 
 
-def collect_ids(cmd: str, regex: str, cwd: Path, timeout_s: int, label: str) -> list[str]:
+PYTEST_NO_TESTS = (5,)  # pytest's exit code for "no tests collected": a legitimate empty result
+
+
+def collect_ids(
+    cmd: str, regex: str, cwd: Path, timeout_s: int, label: str,
+    no_tests_codes: tuple[int, ...] = PYTEST_NO_TESTS,
+) -> list[str]:  # fmt: skip
     """Test ids from the collect command. A collection failure is an error, not "no tests"."""
     code, out = run_cmd(cmd, cwd, timeout_s)
-    if code not in (0, 5):  # 5 = pytest "no tests collected": a legitimate empty result
+    if code != 0 and code not in no_tests_codes:
         tail = "\n".join(out.strip().splitlines()[-8:])
         raise HarnessError(
             f"collecting tests failed on {label} with exit {code} ({cmd!r}):\n{tail}"
@@ -121,13 +141,30 @@ def _step(command: str, cwd: Path, timeout_s: int) -> dict:
     return {"ran": True, "passed": code == 0, "exit": code, "tail": out[-1000:] if code else ""}
 
 
-def resolve_id(raw: str, ids: list[str]) -> str | None:
-    """Full collected id for `raw`, or None. A short form (bare test name, or `file::name` missing
+def split_id(tid: str, sep: str = "::") -> tuple[str, str]:
+    """(test file, name inside it) of a collected id; the separator is `commands.id_sep`."""
+    file, _, name = tid.partition(sep)
+    return file, name
+
+
+def js_regex_escape(text: str) -> str:
+    return re.sub(r"[.*+?^${}()|\[\]\\/]", lambda m: "\\" + m.group(0), text)
+
+
+def id_substitutions(commands: dict, tid: str) -> dict[str, str]:
+    """Tokens a command template may use for one test id: `{id}`, `{file}`, `{name}`, `{name_re}`
+    (the name as an anchored regular expression, for runners that select by name pattern)."""
+    file, name = split_id(tid, commands.get("id_sep", "::"))
+    return {"id": tid, "file": file, "name": name, "name_re": f"^{js_regex_escape(name)}$"}
+
+
+def resolve_id(raw: str, ids: list[str], sep: str = "::") -> str | None:
+    """Full collected id for `raw`, or None. A short form (bare test name, or `file<sep>name` missing
     its directory) resolves only when exactly one collected id matches; otherwise it stays strict."""  # noqa: E501
     if raw in ids:
         return raw
-    if "::" not in raw:
-        hits = [i for i in ids if i.rsplit("::", 1)[-1] == raw]
+    if sep not in raw:
+        hits = [i for i in ids if i.rsplit(sep, 1)[-1] == raw]
     else:
         hits = [i for i in ids if i.endswith("/" + raw)]
     return hits[0] if len(hits) == 1 else None
@@ -191,13 +228,18 @@ def run_gates(
     changed_tests = [(s, p) for s, p in changes if is_test_file(p, test_globs)]
     existing_tests_touched = any(s in ("M", "D", "R") for s, _ in changed_tests)
 
-    with worktree(repo, base) as base_wt, worktree(repo, head) as head_wt:
+    deps = deps_dir(cfg)
+    sep = commands.get("id_sep", "::")
+    no_tests = tuple(commands.get("no_tests_exit_codes", PYTEST_NO_TESTS))
+    with worktree(repo, base, deps=deps) as base_wt, worktree(repo, head, deps=deps) as head_wt:
         base_ids = collect_ids(
-            commands["collect"], commands["collect_regex"], base_wt, timeout_s, f"base {base[:10]}"
-        )
+            commands["collect"], commands["collect_regex"], base_wt, timeout_s,
+            f"base {base[:10]}", no_tests,
+        )  # fmt: skip
         head_ids = collect_ids(
-            commands["collect"], commands["collect_regex"], head_wt, timeout_s, f"head {head[:10]}"
-        )
+            commands["collect"], commands["collect_regex"], head_wt, timeout_s,
+            f"head {head[:10]}", no_tests,
+        )  # fmt: skip
         base_set, head_set = set(base_ids), set(head_ids)
         new_ids = [i for i in head_ids if i not in base_set]
         removed_ids = [i for i in base_ids if i not in head_set]
@@ -210,8 +252,9 @@ def run_gates(
                 shutil.copyfile(head_wt / path, dest)
         passes_on_base, fails_on_head, valid = [], [], []
         for tid in new_ids:
-            base_pass = run_cmd(commands["test_one"], base_wt, timeout_s, {"id": tid})[0] == 0
-            head_pass = run_cmd(commands["test_one"], head_wt, timeout_s, {"id": tid})[0] == 0
+            subs = id_substitutions(commands, tid)
+            base_pass = run_cmd(commands["test_one"], base_wt, timeout_s, subs)[0] == 0
+            head_pass = run_cmd(commands["test_one"], head_wt, timeout_s, subs)[0] == 0
             if base_pass:
                 passes_on_base.append(tid)
             if not head_pass:
@@ -228,7 +271,7 @@ def run_gates(
     resolved_ids: dict[str, str] = {}
 
     def fix(raw: str) -> str:
-        full = resolve_id(raw, head_ids)
+        full = resolve_id(raw, head_ids, sep)
         if full is not None and full != raw:
             resolved_ids[raw] = full
         return full if full is not None else raw

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="0.303726616">
+    <testsuite name="test/timeout.test.js" timestamp="2026-11-25T20:50:03.550Z" hostname="ailab" tests="1" failures="1" errors="0" skipped="0" time="0.303726616">
+        <testcase classname="test/timeout.test.js" name="slow" time="0.303024268">
+            <failure message="Test timed out in 300ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with &quot;testTimeout&quot;." type="TestTimeoutError">
+TestTimeoutError: Test timed out in 300ms.
+If this is a long-running test, pass a timeout value as the last argument or configure it globally with &quot;testTimeout&quot;.
+ ❯ test/timeout.test.js:2:1
+            </failure>
+        </testcase>
+    </testsuite>
+</testsuites>
