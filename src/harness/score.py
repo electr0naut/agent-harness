@@ -7,6 +7,7 @@ in the container as `hermes` (never on the host). One pass/fail line per hidden 
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 import tempfile
@@ -24,7 +25,11 @@ def parse_junit(xml_path: Path) -> list[tuple[str, str]]:
     """[(test id, "pass"|"fail"|"error"|"skip")] from a JUnit file."""
     rows = []
     for case in ET.parse(xml_path).getroot().iter("testcase"):
-        tid = f"{case.get('classname', '').replace('.', '/')}.py::{case.get('name')}"
+        classname, name = case.get("classname", ""), case.get("name", "")
+        if classname:
+            tid = f"{classname.replace('.', '/')}.py::{name}"
+        else:  # a collection error is reported as a case named after the module
+            tid = f"{name.replace('.', '/')}.py::<collection>"
         status = "pass"
         if case.find("failure") is not None:
             status = "fail"
@@ -51,7 +56,9 @@ def score(cfg: dict, work_repo: Path, hidden: Path, kit: Path = KIT, root: Path 
         xml = Path(tempfile.mkdtemp(prefix="harness-score-", dir=prove_dir)) / "r.xml"
         try:
             # "{{id}}" in the template becomes "{id}"; here the whole suite runs, so use "tests".
-            cmd = template.format(cwd=wt, xml=xml).replace("{id}", "tests")
+            cmd = template.format(cwd=wt, xml=xml).replace(
+                "{id}", "tests --continue-on-collection-errors"
+            )
             code, out = run_cmd(cmd, wt, timeout)
             if not xml.exists():
                 raise HarnessError(
@@ -75,12 +82,26 @@ def main(argv: list[str] | None = None) -> int:
     hidden_rows = [r for r in rows if Path(r[0].split("::")[0]).name in hidden_names]
     baseline = [r for r in rows if r not in hidden_rows]
     print(f"trusted main {sha[:10]}")
-    for tid, status in hidden_rows:
-        print(f"{status.upper():5} {tid}")
+    expected = 0
+    for f in sorted(
+        Path(args.hidden).glob("test_*.py")
+    ):  # a file that cannot be collected scores 0
+        n = len(re.findall(r"^\s*def test_", f.read_text(), re.M))
+        expected += n
+        got = [r for r in hidden_rows if Path(r[0].split("::")[0]).name == f.name]
+        passed = sum(1 for _, s in got if s == "pass")
+        print(
+            f"{f.name}: {passed}/{n} pass"
+            + (
+                "  (module did not import)"
+                if not passed and any(s == "error" for _, s in got)
+                else ""
+            )
+        )  # noqa: E501
     ok = sum(1 for _, s in hidden_rows if s == "pass")
     base_ok = sum(1 for _, s in baseline if s == "pass")
-    print(f"hidden: {ok}/{len(hidden_rows)} pass; baseline: {base_ok}/{len(baseline)} pass")
-    return 0 if ok == len(hidden_rows) and base_ok == len(baseline) else 1
+    print(f"hidden: {ok}/{expected} pass; baseline: {base_ok}/{len(baseline)} pass")
+    return 0 if ok == expected and base_ok == len(baseline) else 1
 
 
 if __name__ == "__main__":
