@@ -96,7 +96,10 @@ def criteria(kit: Path, ticket: str) -> list[dict]:
 def ensure_repo(kit: Path, repo: Path) -> None:
     if (repo / ".git").exists():
         return
-    shutil.copytree(kit / "eval" / "fixture" / "repo", repo)
+    # the kit may be read-only (root-owned): copy contents, not permissions, so the repo is writable
+    shutil.copytree(kit / "eval" / "fixture" / "repo", repo, copy_function=shutil.copyfile)
+    for d in [repo, *(p for p in repo.rglob("*") if p.is_dir())]:
+        d.chmod(0o755)
     _git(repo, "init", "-q", "-b", "main")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "fixture baseline")

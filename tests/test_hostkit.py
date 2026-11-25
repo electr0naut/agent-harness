@@ -169,11 +169,17 @@ def test_the_code_that_runs_is_the_tree_on_pythonpath_not_a_copy_somewhere_else(
     import shutil
     import subprocess
 
+    def copy_src(dest: Path) -> None:  # contents, not permissions: the real kit may be read-only
+        shutil.copytree(KIT / "src", dest / "src", copy_function=shutil.copyfile)
+        for d in [dest / "src", *(dest / "src").rglob("*")]:
+            if d.is_dir():
+                d.chmod(0o755)
+
     host = tmp_path / "host-kit"
-    shutil.copytree(KIT / "src", host / "src")
+    copy_src(host)
     (host / "schemas").mkdir()
     lab = tmp_path / "lab-kit"  # stands in for /srv/lab/agent-harness, edited by a "worker"
-    shutil.copytree(KIT / "src", lab / "src")
+    copy_src(lab)
     with (lab / "src" / "harness" / "reviewer.py").open("a") as fh:
         fh.write('\nMARKER = "edited-by-a-worker"\n')
     probe = "import harness.reviewer as r; print(r.CODE_ROOT, getattr(r, 'MARKER', None))"

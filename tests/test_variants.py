@@ -104,3 +104,23 @@ def test_score_catches_and_false_blocks(kit, tmp_path):
     far = {**review, "findings": [{**finding, "line": 40}]}
     (run / "VAR-B1" / "review.json").write_text(json.dumps(far))
     assert score("B1", kit)["caught"] is False
+
+
+def test_ensure_repo_works_from_a_read_only_kit(tmp_path):
+    import os
+    import shutil
+    import stat
+
+    from harness import variants
+
+    kit = tmp_path / "kit"
+    shutil.copytree(Path(__file__).parent.parent / "eval", kit / "eval")
+    for root, dirs, files in os.walk(kit):  # what a root-owned kit looks like to the worker
+        for n in [*dirs, *files]:
+            p = Path(root) / n
+            p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    repo = tmp_path / "repo"
+    variants.ensure_repo(kit, repo)
+    assert (repo / ".git").exists() and os.access(repo, os.W_OK)
+    for n in [*kit.rglob("*"), kit]:  # let pytest clean up
+        n.chmod(n.stat().st_mode | stat.S_IWUSR)
