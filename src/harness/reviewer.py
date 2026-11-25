@@ -232,6 +232,31 @@ def copy_nofollow(src_root: Path, dest_root: Path, rel: str) -> None:
         os.close(dfd)
 
 
+def write_nofollow(root: Path, rel: str, text: str) -> None:
+    """Write one file under `root` without ever following a symlink (see copy_nofollow)."""
+    parts = Path(rel).parts
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            nfd = os.open(part, flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        fd = os.open(
+            parts[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644, dir_fd=dfd
+        )
+        try:
+            os.write(fd, text.encode())
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
 _FIRST_E = re.compile(r"^E\s+(\S.*)$", re.M)
 
 
@@ -508,8 +533,13 @@ class Runner:
                     dest = safe_rel_path(clean, proof["test_file"], schema_globs)
                     if dest is None:
                         raise fixloop.StillBroken(f"stored proof {proof['test_id']}: bad path")
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_text(proof["test_source"])
+                    try:  # the worktree is container-writable: never follow a swapped symlink
+                        write_nofollow(clean, proof["test_file"], proof["test_source"])
+                    except OSError as exc:
+                        raise fixloop.StillBroken(
+                            f"stored proof {proof['test_id']}: could not write it safely "
+                            f"({exc.strerror})"
+                        ) from exc
                     xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
                     try:
                         subs = id_substitutions(self.cfg["commands"], proof["test_id"])

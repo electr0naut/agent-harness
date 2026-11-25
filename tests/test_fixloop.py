@@ -360,3 +360,68 @@ def test_a_card_that_cannot_be_blocked_does_not_undo_the_pass(world):
     r.kanban = strict
     assert fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1])
     assert b.cards[b.old["gatekeeper"]]["status"] == "archived" and len(fixloop.read_ledger()) == 1
+
+
+def test_stored_proof_is_written_without_following_a_symlinked_directory(
+    world, tmp_path, monkeypatch
+):
+    from test_reviewer import git
+
+    b = Board()
+    new_rev = first_pass(world, b)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    repo = world[1]
+    git(repo, "checkout", "-q", "harness/PRC-1")
+    (repo / "tests").symlink_to(outside)  # the worker swaps tests/ for a link out of the worktree
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "link")
+    git(repo, "checkout", "-q", "--detach")
+    # the path check passed before the swap: only the nofollow write stands in the way
+    monkeypatch.setattr(reviewer, "safe_rel_path", lambda root, rel, globs: root / rel)
+    out = review_runner(world, [], fake_claude(), b).run_once()
+    assert out == f"blocked {new_rev}"
+    blk = [c for c in b.calls if c[0] == "block" and c[1] == new_rev][-1]
+    assert "needs_input" in blk and "could not write it safely" in blk[-1]
+    assert list(outside.iterdir()) == []  # nothing was written through the link
+
+
+def test_write_nofollow_refuses_symlinks_in_the_path_and_as_the_file(tmp_path):
+    root, other = tmp_path / "root", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    reviewer.write_nofollow(root, "tests/test_a.py", "x")
+    assert (root / "tests" / "test_a.py").read_text() == "x"
+    (root / "d").symlink_to(other)
+    with pytest.raises(OSError):
+        reviewer.write_nofollow(root, "d/test_b.py", "y")
+    (root / "tests" / "link.py").symlink_to(other / "t.py")
+    with pytest.raises(OSError):
+        reviewer.write_nofollow(root, "tests/link.py", "z")
+    assert list(other.iterdir()) == []
+
+
+def test_a_proven_finding_without_a_proof_source_refuses_the_pass_and_keeps_it(world):
+    enable(world[3])
+    b = Board()
+    b.cards[b.old["reviewer"]]["status"] = "ready"
+    r = review_runner(world, [], fake_claude(), b)
+    bad = {
+        "proven": [
+            {
+                "finding": {"id": "F1"},
+                "proof_test": {
+                    "test_file": "tests/t.py",
+                    "test_id": "tests/t.py::t",
+                    "test_source": None,
+                },
+            }
+        ]
+    }  # noqa: E501
+    n_cards = len(b.cards)
+    assert not fixloop.request_fix(r, "PRC-1", b.old["reviewer"], "review", bad, world[1])
+    assert fixloop.read_ledger() == [] and len(b.cards) == n_cards  # the one pass is not used up
+    assert not fixloop.request_fix(
+        r, "PRC-1", b.old["reviewer"], "review", {"proven": []}, world[1]
+    )
+    assert fixloop.read_ledger() == []

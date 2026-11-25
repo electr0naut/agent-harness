@@ -69,17 +69,25 @@ def proofs_dir(key: str, n: int, root: Path | None = None) -> Path:
     return (root or TRUSTED_ROOT).parent / "proofs" / key / str(n)
 
 
+def check_proofs(feedback: dict) -> None:
+    """Every proven finding must carry its proof test (file, id, source), or no pass is granted."""
+    items = feedback.get("proven", [])
+    if not items:
+        raise HarnessError("a review-triggered pass needs at least one proven finding")
+    for item in items:
+        t = item.get("proof_test") or {}
+        if not (t.get("test_file") and t.get("test_id") and t.get("test_source") is not None):
+            raise HarnessError("a proven finding has no stored proof test; refusing a fix pass")
+
+
 def store_proofs(key: str, n: int, feedback: dict, root: Path | None = None) -> int:
     d = proofs_dir(key, n, root)
     d.mkdir(parents=True, exist_ok=True)
     count = 0
-    for item in feedback.get("proven", []):
-        t = item.get("proof_test") or {}
-        if not (t.get("test_file") and t.get("test_id") and t.get("test_source") is not None):
-            raise HarnessError("a proven finding has no stored proof test; refusing a fix pass")
-        (d / f"{count}.json").write_text(
-            json.dumps({**t, "finding_id": (item["finding"] or {}).get("id")})
-        )
+    for item in feedback["proven"]:
+        t = item["proof_test"]
+        record = {**t, "finding_id": (item["finding"] or {}).get("id")}
+        (d / f"{count}.json").write_text(json.dumps(record))
         count += 1
     return count
 
@@ -190,6 +198,12 @@ def request_fix(
     }
     if not all(old.values()) or cid not in old.values():
         return False
+    if trigger == "review":  # validate first: a refused pass must not use up the ticket's one pass
+        try:
+            check_proofs(feedback)
+        except HarnessError as exc:
+            print(f"fix loop refused for {key}: {exc}", file=sys.stderr)
+            return False
     n = used + 1
     run = runner.kit / "work" / "runs" / key
     entry = {
