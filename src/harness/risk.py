@@ -3,8 +3,9 @@
 Inputs the container cannot influence: the paths the branch changed (read from the host-only trusted
 repo) and the ticket's labels (recorded by the loader in host-only state next to the queue).
 
-- **high**: the branch touches a high-risk path (the test-runner and dependency config below plus
-  `[risk] high_risk_globs`), or the ticket carries a high-risk label. Always the full review.
+- **high**: the diff changes more than `[risk] high_diff_lines` lines, the branch touches a
+  high-risk path (the test-runner and dependency config below plus `[risk] high_risk_globs`), or
+  the ticket carries a high-risk label. Always the full review.
 - **low**: no high-risk path, and either every changed path is in `[risk] low_risk_globs` (docs,
   tests) or the ticket carries a low-risk label. The Claude refuter is skipped, but only when the
   finder reports nothing at critical or high; any critical or high finding gets the full path.
@@ -92,7 +93,7 @@ def read_labels(root: Path | None = None) -> dict[str, list[str]]:
     return data
 
 
-def classify(cfg: dict, paths: Iterable[str], labels: Iterable[str]) -> dict:
+def classify(cfg: dict, paths: Iterable[str], labels: Iterable[str], diff_lines: int = 0) -> dict:
     """{"tier": "high"|"standard"|"low", "reason": str}; unreadable inputs never reach here."""
     risk = cfg.get("risk", {})
     paths, labels = sorted(paths), set(labels)
@@ -101,6 +102,9 @@ def classify(cfg: dict, paths: Iterable[str], labels: Iterable[str]) -> dict:
         hit = _any(p, high_globs)
         if hit:
             return {"tier": "high", "reason": f"{p} matches high-risk glob {hit}"}
+    limit = int(risk.get("high_diff_lines", 0))
+    if limit and diff_lines > limit:
+        return {"tier": "high", "reason": f"the diff changes {diff_lines} lines (limit {limit})"}
     hot = labels & set(risk.get("high_risk_labels", []))
     if hot:
         return {"tier": "high", "reason": f"ticket label {sorted(hot)[0]} is high-risk"}

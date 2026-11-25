@@ -19,3 +19,24 @@ def test_committed_config_parses_and_has_one_risk_table(name):
 
 def test_container_config_ships_the_risk_tiers_off():
     assert tomllib.loads((KIT / "harness.toml").read_text())["risk"]["enabled"] is False
+
+
+ALLOWED_RISK_KEYS = {
+    "enabled",
+    "high_risk_globs",
+    "high_risk_labels",
+    "high_diff_lines",
+    "low_risk_globs",
+    "low_risk_labels",
+}
+
+
+@pytest.mark.parametrize("name", ["harness.toml", "harness.host.toml"])
+def test_risk_table_has_no_unknown_or_dead_keys(name):
+    """Old BUILD_SPEC keys (high_paths, medium_*) were silently ignored; none may come back."""
+    risk = tomllib.loads((KIT / name).read_text())["risk"]
+    assert set(risk) <= ALLOWED_RISK_KEYS, sorted(set(risk) - ALLOWED_RISK_KEYS)
+    assert risk["high_diff_lines"] == 500
+    for pattern in ("auth/*", "*/auth/*", "payments/*", "*/payments/*", "infra/*", "*/infra/*"):
+        assert pattern in risk["high_risk_globs"]
+    assert "risk:high" in risk["high_risk_labels"]

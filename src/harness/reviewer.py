@@ -89,6 +89,18 @@ def changed_paths(repo: Path, base: str, head: str) -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
+def changed_line_count(repo: Path, base: str, head: str) -> int:
+    """Lines added plus deleted by the diff (binary files count 0; their paths still classify)."""
+    out = _git(
+        repo, "diff", "--no-ext-diff", "--no-textconv", "--numstat", "--no-renames", base, head
+    )
+    total = 0
+    for line in out.splitlines():
+        added, deleted, _ = (line.split("\t", 2) + ["", "", ""])[:3]
+        total += (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+    return total
+
+
 def parse_json_objects(text: str) -> list[dict]:
     """Every top-level balanced {...} object in `text`, in order (prose around them is ignored)."""
     out: list[dict] = []
@@ -598,6 +610,7 @@ class Runner:
             self.cfg,
             changed_paths(self.tr, base, self.sha),
             risk.read_labels(self.trusted_root).get(key, []),
+            changed_line_count(self.tr, base, self.sha),
         )
         skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))
         for f in [] if skip_refute else kept:

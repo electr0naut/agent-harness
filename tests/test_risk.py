@@ -289,3 +289,48 @@ def test_review_classifies_a_deleted_file_by_its_old_path(world):
     assert report["risk"]["tier"] == "high" and "calc.py" in report["risk"]["reason"]
     report, _ = review(world, [], low_risk_globs=["docs/*"])
     assert report["risk"]["tier"] == "standard"  # a deleted source file is not docs-only
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "auth/login.py",
+        "src/auth/login.py",
+        "payments/x.py",
+        "a/b/migrations/001.sql",
+        "infra/main.tf",
+    ],
+)
+def test_the_projects_configured_sensitive_paths_are_high(path):
+    import tomllib
+    from pathlib import Path
+
+    cfg = tomllib.loads((Path(__file__).parent.parent / "harness.host.toml").read_text())
+    assert risk.classify(cfg, [path], [])["tier"] == "high"
+    assert risk.classify(cfg, ["src/ordinary.py"], [])["tier"] == "standard"
+
+
+def test_a_diff_over_the_line_limit_is_high_and_the_limit_itself_is_not():
+    c = cfg(high_diff_lines=500)
+    assert risk.classify(c, ["src/a.py"], [], 501)["tier"] == "high"
+    assert "501 lines" in risk.classify(c, ["src/a.py"], [], 501)["reason"]
+    assert risk.classify(c, ["src/a.py"], [], 500)["tier"] == "standard"
+    assert risk.classify(c, ["docs/a.md"], [], 900)["tier"] == "high"  # size beats "docs only"
+    assert risk.classify({}, ["src/a.py"], [], 10_000)["tier"] == "standard"  # no limit configured
+
+
+def test_changed_line_count_adds_added_and_deleted_lines(tmp_path):
+    from harness.reviewer import changed_line_count
+
+    r, git = git_repo(tmp_path)
+    base = head_of(r)
+    (r / "src" / "a.py").write_text("a = 2\nb = 2\nc = 3\n")  # 1 deleted, 3 added
+    (r / "new.txt").write_text("1\n2\n")  # 2 added
+    git("add", "-A")
+    git("commit", "-q", "-m", "head")
+    assert changed_line_count(r, base, head_of(r)) == 6
+
+
+def test_review_goes_high_on_a_large_diff(world):
+    report, claude = review(world, [MEDIUM], high_diff_lines=2, **LOW)
+    assert report["risk"]["tier"] == "high" and claude.refutes == 1

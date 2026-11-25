@@ -46,20 +46,20 @@ timeout_s = 300
 min_risk = "medium"
 
 [risk]
-high_paths = ["*/auth/*", "*/payments/*", "*/migrations/*", "infra/*"]
-medium_paths = ["pricing/*"]
-medium_diff_lines = 150
-high_diff_lines = 500
-high_labels = ["risk:high"]
 # D2: risk tiers. Test-runner and dependency config (package.json, package-lock.json, vitest.config.*,
-# conftest.py, pyproject.toml), agent instruction files and CI/build files are always high-risk.
-# `enabled = true` lets the low tier skip the Claude refuter when the finder reports nothing at
-# critical or high. Undo: `enabled = false`.
+# conftest.py, pyproject.toml), agent instruction files and CI/build files are always high-risk, on
+# top of the globs and labels below. `enabled = true` lets the low tier skip the Claude refuter when
+# the finder reports nothing at critical or high. Undo: `enabled = false`.
 enabled = false
-high_risk_globs = []
-high_risk_labels = ["security", "payments", "migration"]
+# A pattern without a "/" matches the file name at any depth; one with a "/" matches the whole path,
+# so list both `auth/*` (top level) and `*/auth/*` (nested).
+high_risk_globs = ["auth/*", "*/auth/*", "payments/*", "*/payments/*", "migrations/*", "*/migrations/*", "infra/*", "*/infra/*"]
+high_risk_labels = ["security", "payments", "migration", "risk:high"]
+# A diff that changes more lines than this (added plus deleted) is high-risk.
+high_diff_lines = 500
 low_risk_globs = ["docs/*", "*.md"]
 low_risk_labels = ["docs", "chore"]
+
 [review]
 confidence_block = 80
 min_confidence = 50
