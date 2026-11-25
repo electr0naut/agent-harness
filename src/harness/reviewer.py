@@ -137,8 +137,11 @@ def read_run_files(run_dir: Path, key: str, kit: Path, default_repo: Path) -> tu
 
     Nothing from them reaches git or the filesystem until it passes these checks.
     """
-    allowed = {(kit / "work" / n).resolve() for n in ("fixture-repo", "variant-repo")}
-    allowed.add(default_repo.resolve())
+    candidates = [kit / "work" / n for n in ("fixture-repo", "variant-repo")] + [default_repo]
+    for c in candidates:  # work/ is writable from the container: a symlink could redirect us
+        if c.is_symlink():
+            raise RunFileError(f"{c.name} is a symlink; refusing to use it as a repository")
+    allowed = {c.resolve() for c in candidates}
     repo = default_repo
     repo_file = run_dir / "repo.txt"
     if repo_file.exists():
@@ -203,6 +206,8 @@ def proof_outcome(xml_path: Path, finding_failure: str) -> tuple[bool | None, st
     first = m.group(1) if m else (failure.get("message") or "")
     if re.match(r"(assert\b|AssertionError)", first):
         return True, "assertion failed"
+    if re.match(r"(Failed:\s*)?DID NOT RAISE\b", first):
+        return True, "expected exception not raised"
     exc = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(Error|Exception)\b", first)
     if exc and exc.group(0) in finding_failure:
         return True, f"{exc.group(0)} named in the finding"
@@ -346,9 +351,9 @@ class Runner:
         """The proving test runs inside the container (as `hermes`), never on the host."""
         review = self.cfg.get("review", {})
         template = review.get("prove_cmd")
-        if template:
-            return template.format(cwd=cwd, xml=xml)
-        return f"{self.cfg['commands']['test_one']} --junitxml={xml}"  # tests only
+        if not template:
+            raise HarnessError("review.prove_cmd is not set; refusing to run a proof on the host")
+        return template.format(cwd=cwd, xml=xml)
 
     def prove(self, f: dict) -> dict:
         """Write a failing test in a scratch worktree, then re-run it in a clean one.

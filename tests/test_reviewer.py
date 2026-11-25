@@ -15,6 +15,7 @@ from harness.reviewer import (
     decide,
     filter_findings,
     parse_json_object,
+    proof_outcome,
     validate,
 )
 
@@ -56,7 +57,12 @@ def world(tmp_path):
     )
     cfg = {
         "commands": {"test_one": f"{PY} -m pytest -q {{id}}"},
-        "review": {"min_confidence": 50, "line_tolerance": 3, "confidence_block": 80},
+        "review": {
+            "min_confidence": 50,
+            "line_tolerance": 3,
+            "confidence_block": 80,
+            "prove_cmd": PY + " -m pytest -q {{id}} --junitxml={xml}",
+        },
     }
     return kit, repo, run, cfg
 
@@ -436,7 +442,6 @@ def test_hostile_base_txt_blocks(world, bad):
 
 def test_prove_uses_the_configured_container_command_and_no_bash(world):
     kit, repo, run, cfg = world
-    cfg["review"]["prove_cmd"] = PY + " -m pytest -q {{id}} --junitxml={xml}"
     seen = {}
     inner = fake_claude()
 
@@ -450,3 +455,39 @@ def test_prove_uses_the_configured_container_command_and_no_bash(world):
     assert r.prove(FINDING)["proven"] is True
     assert seen["tools"] == ["Read", "Write", "Edit"]
     assert r.proof_command(Path("/w"), Path("/x.xml")).endswith("--junitxml=/x.xml")
+
+
+def test_proof_command_fails_closed_without_prove_cmd(world, monkeypatch):
+    del world[3]["review"]["prove_cmd"]
+    r, k, _ = runner(world, [])
+    r.head = "harness/PRC-1"
+    ran = []
+    monkeypatch.setattr(reviewer, "run_cmd", lambda *a, **kw: ran.append(a) or (0, ""))
+    with pytest.raises(HarnessError, match="prove_cmd"):
+        r.prove(FINDING)
+    assert ran == []
+
+
+def test_symlinked_fixture_repo_blocks_the_card(world):
+    kit, repo, run, cfg = world
+    work = kit / "work"
+    work.mkdir(exist_ok=True)
+    (work / "fixture-repo").symlink_to(repo)
+    r, k, _ = runner(world, [])
+    assert r.run_once() == "blocked t_9"
+    assert "symlink" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def _junit(tmp_path, message):
+    xml = tmp_path / "r.xml"
+    xml.write_text(
+        f'<testsuites><testsuite><testcase name="t"><failure message="{message}">E   {message}'
+        "</failure></testcase></testsuite></testsuites>"
+    )
+    return xml
+
+
+def test_did_not_raise_is_proof_but_bare_fail_is_not(tmp_path):
+    ok, why = proof_outcome(_junit(tmp_path, "Failed: DID NOT RAISE &lt;class ValueError&gt;"), "x")
+    assert ok is True and "not raised" in why
+    assert proof_outcome(_junit(tmp_path, "Failed: boom"), "x")[0] is None
