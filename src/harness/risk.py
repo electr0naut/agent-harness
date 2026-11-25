@@ -3,7 +3,8 @@
 Inputs the container cannot influence: the paths the branch changed (read from the host-only trusted
 repo) and the ticket's labels (recorded by the loader in host-only state next to the queue).
 
-- **high**: the diff changes more than `[risk] high_diff_lines` lines, the branch touches a
+- **high**: the diff edits or deletes a test that exists on base, changes more than
+  `[risk] high_diff_lines` lines, the branch touches a
   high-risk path (the test-runner and dependency config below plus `[risk] high_risk_globs`), or
   the ticket carries a high-risk label. Always the full review.
 - **low**: no high-risk path, and either every changed path is in `[risk] low_risk_globs` (docs,
@@ -93,7 +94,13 @@ def read_labels(root: Path | None = None) -> dict[str, list[str]]:
     return data
 
 
-def classify(cfg: dict, paths: Iterable[str], labels: Iterable[str], diff_lines: int = 0) -> dict:
+def classify(
+    cfg: dict,
+    paths: Iterable[str],
+    labels: Iterable[str],
+    diff_lines: int = 0,
+    tests_touched: Iterable[str] = (),
+) -> dict:
     """{"tier": "high"|"standard"|"low", "reason": str}; unreadable inputs never reach here."""
     risk = cfg.get("risk", {})
     paths, labels = sorted(paths), set(labels)
@@ -102,6 +109,12 @@ def classify(cfg: dict, paths: Iterable[str], labels: Iterable[str], diff_lines:
         hit = _any(p, high_globs)
         if hit:
             return {"tier": "high", "reason": f"{p} matches high-risk glob {hit}"}
+    touched = sorted(tests_touched)
+    if touched:  # editing or deleting a test that exists on base can change what "pass" means
+        return {
+            "tier": "high",
+            "reason": f"the diff edits or deletes the existing test {touched[0]}",
+        }
     limit = int(risk.get("high_diff_lines", 0))
     if limit and diff_lines > limit:
         return {"tier": "high", "reason": f"the diff changes {diff_lines} lines (limit {limit})"}

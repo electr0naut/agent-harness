@@ -99,6 +99,18 @@ def run_gatekeeper_once(runner: Runner) -> str:
             report = None
         if report is not None:
             if code == 0:
+                try:
+                    touched = fixloop.fix_pass_test_violations(runner, key, base, runner.sha)
+                except HarnessError as exc:  # an unreadable ledger: fail closed
+                    runner.kanban(["block", cid, "--kind", "needs_input", f"{key}: {exc}"])
+                    return f"blocked {cid}"
+                if touched:  # deleting the failing test is the cheapest way to go green
+                    runner.kanban(
+                        ["block", cid, "--kind", "needs_input",
+                         f"{key}: the fix pass edited or deleted tests that exist on base "
+                         f"({', '.join(touched)}); a person must decide"]
+                    )  # fmt: skip
+                    return f"blocked {cid}"
                 runner.kanban(
                     ["complete", cid, "--summary", f"{key}: gates passed",
                      "--metadata", json.dumps(report)]

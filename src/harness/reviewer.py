@@ -101,6 +101,26 @@ def changed_line_count(repo: Path, base: str, head: str) -> int:
     return total
 
 
+def touched_base_tests(repo: Path, base: str, head: str, globs: list[str]) -> list[str]:
+    """Test files that exist on `base` and were modified or deleted by the branch."""
+    from .gates import is_test_file
+
+    out = _git(
+        repo,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-status",
+        "-z",
+        base,
+        head,
+    )
+    parts = [p for p in out.split("\0") if p]
+    pairs = zip(parts[::2], parts[1::2], strict=False)
+    return sorted(p for st, p in pairs if st in ("M", "D") and is_test_file(p, globs))
+
+
 def parse_json_objects(text: str) -> list[dict]:
     """Every top-level balanced {...} object in `text`, in order (prose around them is ignored)."""
     out: list[dict] = []
@@ -611,6 +631,9 @@ class Runner:
             changed_paths(self.tr, base, self.sha),
             risk.read_labels(self.trusted_root).get(key, []),
             changed_line_count(self.tr, base, self.sha),
+            touched_base_tests(
+                self.tr, base, self.sha, self.cfg.get("commands", {}).get("test_globs", ["tests/*"])
+            ),
         )
         skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))
         for f in [] if skip_refute else kept:

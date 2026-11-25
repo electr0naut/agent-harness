@@ -425,3 +425,102 @@ def test_a_proven_finding_without_a_proof_source_refuses_the_pass_and_keeps_it(w
         r, "PRC-1", b.old["reviewer"], "review", {"proven": []}, world[1]
     )
     assert fixloop.read_ledger() == []
+
+
+# ---- a fix pass may not edit or delete a test that exists on base ----
+
+
+def two_heads(tmp_path):
+    """base with tests/test_old.py; first head adds tests/test_new.py; returns repo and shas."""
+    from test_risk import git_repo, head_of
+
+    r, git = git_repo(tmp_path)
+    (r / "tests").mkdir(exist_ok=True)
+    (r / "tests" / "test_old.py").write_text("def test_old():\n    assert True\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base tests")
+    base = head_of(r)
+    (r / "tests" / "test_new.py").write_text("def test_new():\n    assert True\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "first attempt")
+    return r, git, base, head_of(r)
+
+
+def test_a_fix_pass_that_deletes_or_edits_a_base_test_is_detected(tmp_path):
+    from test_risk import head_of
+
+    r, git, base, first = two_heads(tmp_path)
+    (r / "tests" / "test_old.py").unlink()  # the cheapest way to make a failing check green
+    git("add", "-A")
+    git("commit", "-q", "-m", "fix")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == [
+        "tests/test_old.py"
+    ]
+    git("checkout", "-q", first)
+    (r / "tests" / "test_old.py").write_text("def test_old():\n    assert 1 == 1\n")  # an edit
+    git("commit", "-qam", "edit")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == [
+        "tests/test_old.py"
+    ]
+
+
+def test_a_fix_pass_may_fix_a_test_the_first_attempt_added(tmp_path):
+    from test_risk import head_of
+
+    r, git, base, first = two_heads(tmp_path)
+    (r / "tests" / "test_new.py").write_text("def test_new():\n    assert 2 == 2\n")
+    (r / "src.py").write_text("x = 1\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "fix")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == []
+    (r / "tests" / "test_new.py").unlink()  # even deleting the ticket's own new test is fine
+    git("add", "-A")
+    git("commit", "-q", "-m", "drop")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == []
+
+
+def run_pass_gate(world, monkeypatch, touched, with_ledger=True):
+    """A gates PASS on a ticket that has used its fix pass; `touched` is what the helper reports."""
+    enable(world[3])
+    b = Board()
+    if with_ledger:
+        fixloop.write_ledger([{"key": "PRC-1", "retry": 1, "trigger": "gates", "head": "f" * 40}])
+    r = gate_runner(world, b, code=0)
+    seen = []
+    monkeypatch.setattr(fixloop, "base_tests_changed", lambda *a, **k: (seen.append(a), touched)[1])
+    return run_gatekeeper_once(r), b, seen
+
+
+def test_a_passing_retry_that_touched_base_tests_blocks_for_a_human(world, monkeypatch):
+    out, b, seen = run_pass_gate(world, monkeypatch, ["tests/test_marker.py"])
+    gid = b.old["gatekeeper"]
+    assert out == f"blocked {gid}" and b.cards[gid]["status"] == "blocked"
+    blk = [c for c in b.calls if c[0] == "block"][-1]
+    assert (
+        "needs_input" in blk
+        and "tests/test_marker.py" in blk[-1]
+        and "a person must decide" in blk[-1]
+    )
+    assert not [c for c in b.calls if c[0] == "complete"]  # it never reaches the review
+    assert seen[0][2] == "f" * 40  # compared with the first attempt's head
+
+
+def test_a_passing_retry_that_touched_no_base_test_completes(world, monkeypatch):
+    out, b, _ = run_pass_gate(world, monkeypatch, [])
+    assert out == f"completed {b.old['gatekeeper']}"
+
+
+def test_a_first_pass_is_not_blocked_by_the_fix_pass_rule(world, monkeypatch):
+    out, b, seen = run_pass_gate(world, monkeypatch, ["tests/test_marker.py"], with_ledger=False)
+    assert out == f"completed {b.old['gatekeeper']}" and seen == []  # no ledger entry: not a retry
+
+
+def test_an_unreadable_ledger_blocks_a_passing_gate(world, monkeypatch):
+    enable(world[3])
+    path = fixloop.ledger_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("{oops")
+    b = Board()
+    out = run_gatekeeper_once(gate_runner(world, b, code=0))
+    assert out == f"blocked {b.old['gatekeeper']}"
+    assert "corrupt" in [c for c in b.calls if c[0] == "block"][-1][-1]

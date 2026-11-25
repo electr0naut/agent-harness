@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from test_reviewer import FINDING, fake_claude, runner, world  # noqa: F401
 
-from harness import HarnessError, risk
+from harness import HarnessError, reviewer, risk
 
 MEDIUM = {**FINDING, "severity": "medium"}
 
@@ -333,4 +333,38 @@ def test_changed_line_count_adds_added_and_deleted_lines(tmp_path):
 
 def test_review_goes_high_on_a_large_diff(world):
     report, claude = review(world, [MEDIUM], high_diff_lines=2, **LOW)
+    assert report["risk"]["tier"] == "high" and claude.refutes == 1
+
+
+# ---- a first pass that edits or deletes a base test is high ----
+
+
+def test_editing_or_deleting_a_test_on_base_is_a_high_risk_signal():
+    out = risk.classify({}, ["docs/a.md"], [], 0, ["tests/test_old.py"])
+    assert out["tier"] == "high" and "tests/test_old.py" in out["reason"]
+    assert risk.classify({}, ["docs/a.md"], [], 0, [])["tier"] == "low"  # nothing touched
+
+
+def test_touched_base_tests_reads_modified_and_deleted_not_added_files(tmp_path):
+    from harness.reviewer import touched_base_tests
+
+    r, git = git_repo(tmp_path)
+    (r / "tests").mkdir(exist_ok=True)
+    for n in ("a", "b", "c"):
+        (r / "tests" / f"test_{n}.py").write_text("x = 1\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "tests")
+    base = head_of(r)
+    (r / "tests" / "test_a.py").write_text("x = 2\n")  # edited
+    (r / "tests" / "test_b.py").unlink()  # deleted
+    (r / "tests" / "test_d.py").write_text("x = 1\n")  # added: not on base
+    git("add", "-A")
+    git("commit", "-q", "-m", "head")
+    got = touched_base_tests(r, base, head_of(r), ["tests/*"])
+    assert got == ["tests/test_a.py", "tests/test_b.py"]
+
+
+def test_review_goes_high_when_the_branch_edits_a_base_test(world, monkeypatch):
+    monkeypatch.setattr(reviewer, "touched_base_tests", lambda *a, **k: ["tests/test_old.py"])
+    report, claude = review(world, [MEDIUM], **LOW)
     assert report["risk"]["tier"] == "high" and claude.refutes == 1

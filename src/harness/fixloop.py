@@ -105,6 +105,35 @@ def load_proofs(entry: dict, root: Path | None = None) -> list[dict]:
     return found
 
 
+def base_tests_changed(
+    tr: Path, base: str, first_head: str, head: str, globs: list[str]
+) -> list[str]:
+    """Test files that exist on `base` and differ between the first attempt's head and `head`.
+
+    A test the ticket added in its first attempt is not on `base`, so it can still be fixed; a test
+    that was already on `base` may not be edited or deleted by the fix pass (a person decides).
+    """
+    from .gates import _git, is_test_file
+
+    on_base = set(_git(tr, "ls-tree", "-r", "--name-only", "-z", base).split("\0"))
+    changed = _git(
+        tr, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+        first_head, head,
+    ).split("\0")  # fmt: skip
+    return sorted(p for p in changed if p and p in on_base and is_test_file(p, globs))
+
+
+def fix_pass_test_violations(
+    runner, key: str, base: str, head: str, root: Path | None = None
+) -> list[str]:
+    """Base tests the retry edited or deleted; empty unless `key` is on its fix pass."""
+    entries = [e for e in read_ledger(root) if e["key"] == key and e.get("head")]
+    if not entries:
+        return []
+    globs = runner.cfg.get("commands", {}).get("test_globs", ["tests/*"])
+    return base_tests_changed(runner.tr, base, entries[-1]["head"], head, globs)
+
+
 def passes_used(key: str, root: Path | None = None) -> int:
     return sum(1 for e in read_ledger(root) if e["key"] == key)
 
