@@ -184,6 +184,12 @@ def test_fix_lens_is_registered_with_its_own_overlay_and_dependency_folder():
     assert overlay["commands"]["deps_dir"] == "/srv/lab/agent-harness/deps/fix-lens/node_modules"
     assert overlay["mutation"]["engine"] == "stryker"
     assert overlay["commands"]["collect"] == "node_modules/.bin/vitest list"  # same runner as D4
+    # top-level test() calls: ids are `file > test name`, with no suite in between
+    assert (
+        overlay["commands"]["id_example"]
+        == "test/framing.test.js > splits two messages on one line"
+    )
+    assert overlay["commands"]["id_kind"] == "Vitest test id (file > test name)"
 
 
 class RecordingBoard:

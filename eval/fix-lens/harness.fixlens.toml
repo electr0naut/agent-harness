@@ -1,5 +1,6 @@
 # FIX Lens: the JavaScript overlay (Vitest + jsdom), with its own dependency folder.
-# Same commands as eval/fixture-js/harness.js.toml; only deps_dir differs.
+# Same commands as eval/fixture-js/harness.js.toml; deps_dir differs, and the tests are top-level
+# test() calls (technical design), so their Vitest ids are `file > test name`.
 # Config values that differ for a Vitest project. Everything not listed keeps the pytest default.
 # `deps_dir` is an installed node_modules that every worktree gets as a symlink (installing is not a
 # gate step); the commands run from the worktree root, so the Vitest binary is a relative path.
@@ -12,8 +13,8 @@ test_one = "node_modules/.bin/vitest run {file} -t {name_re}"
 collect = "node_modules/.bin/vitest list"
 collect_regex = '^\S+ > .+'
 collect_display = "vitest list"
-id_example = "test/slug.test.js > slugify > lowercases"
-id_kind = "Vitest test id (file > suite > test)"
+id_example = "test/framing.test.js > splits two messages on one line"
+id_kind = "Vitest test id (file > test name)"
 test_dir = "test/"
 id_sep = " > "
 test_globs = ["test/*"]
