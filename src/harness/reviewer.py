@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, queue, trusted
+from . import HarnessError, fixloop, queue, trusted
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
@@ -480,6 +480,7 @@ class Runner:
                     return none(res, "test_file is outside the worktree or not a test path")
                 try:
                     copy_nofollow(scratch, clean, tfile)
+                    source = (clean / tfile).read_text(errors="replace")[:20000]
                 except OSError as exc:  # a symlink or a vanished file: not a proof
                     return none(res, f"could not copy the test safely: {exc.strerror}")
                 xml = Path(tempfile.mkdtemp(prefix="harness-junit-", dir=prove_dir)) / "r.xml"
@@ -490,7 +491,7 @@ class Runner:
                     proven, why = proof_outcome(xml, f["failure"], types)
                 finally:
                     shutil.rmtree(xml.parent, ignore_errors=True)
-        return {"finding_id": f["id"], "proven": proven, "note": why, **res}
+        return {"finding_id": f["id"], "proven": proven, "note": why, "test_source": source, **res}
 
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
@@ -609,6 +610,10 @@ class Runner:
             f"{len(d['notes'])} notes, {len(report['skipped_budget'])} skipped for budget; "
             f"${report['cost_usd']}"
         )
+        if d["blocking"] and fixloop.request_fix(
+            self, key, cid, "review", fixloop.review_feedback(report), self.repo
+        ):
+            return f"fix requested for {cid}"  # proven findings only; unproven never retry
         if d["blocking"] or d["blocking_unproven"]:
             self.kanban(["block", cid, "--kind", "needs_input", summary + " (see review.json)"])
             return f"blocked {cid}"

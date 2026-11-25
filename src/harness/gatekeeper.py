@@ -13,7 +13,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import HarnessError, trusted
+from . import HarnessError, fixloop, trusted
 from .gates import run_cmd
 from .reviewer import KIT, RunFileError, Runner, attempts, read_run_files, save_attempts
 
@@ -104,6 +104,8 @@ def run_gatekeeper_once(runner: Runner) -> str:
                      "--metadata", json.dumps(report)]
                 )  # fmt: skip
                 return f"completed {cid}"
+            if fixloop.request_fix(runner, key, cid, "gates", fixloop.gate_feedback(report), repo):
+                return f"fix requested for {cid}"
             runner.kanban(
                 [
                     "block",

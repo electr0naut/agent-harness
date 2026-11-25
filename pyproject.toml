@@ -14,3 +14,7 @@ extend-exclude = ["eval/fixture"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# the fixture `world` is imported from test_reviewer and then used as an argument
+"tests/test_fixloop.py" = ["F811"]

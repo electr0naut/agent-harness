@@ -146,3 +146,9 @@ cmd_timeout_s = 600
 # Set host = true only after `gatekeeper` is removed from kanban.dispatch_profiles (else both would work the card).
 [gatekeeper]
 host = true
+
+# D1: one automatic fix pass after a failed gate or a proven finding. Off until the reviewer approves
+# switching it on (it needs host = true above, so the retry gates run without a model).
+[fixloop]
+enabled = false
+max_retries = 1
