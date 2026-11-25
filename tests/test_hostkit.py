@@ -161,3 +161,33 @@ def test_the_unit_runs_from_the_host_kit_and_not_from_srv_lab(tmp_path):
     shipped = (KIT / "systemd" / "harness-reviewer.service").read_text()
     assert "/srv/lab" not in shipped.replace("never from\n# /srv/lab", "")
     assert "%h/.local/share/agent-harness/kit" in shipped
+
+
+def test_the_code_that_runs_is_the_tree_on_pythonpath_not_a_copy_somewhere_else(tmp_path):
+    """The unit sets PYTHONPATH to the host kit and runs `python -P`: editing another copy of
+    reviewer.py (such as the one in /srv/lab) changes nothing the host runs."""
+    import shutil
+    import subprocess
+
+    host = tmp_path / "host-kit"
+    shutil.copytree(KIT / "src", host / "src")
+    (host / "schemas").mkdir()
+    lab = tmp_path / "lab-kit"  # stands in for /srv/lab/agent-harness, edited by a "worker"
+    shutil.copytree(KIT / "src", lab / "src")
+    with (lab / "src" / "harness" / "reviewer.py").open("a") as fh:
+        fh.write('\nMARKER = "edited-by-a-worker"\n')
+    probe = "import harness.reviewer as r; print(r.CODE_ROOT, getattr(r, 'MARKER', None))"
+
+    def what_runs(src: Path) -> list[str]:
+        out = subprocess.run(
+            [sys.executable, "-P", "-c", probe], capture_output=True, text=True, check=True,
+            cwd=tmp_path, env={"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin"},
+        ).stdout.split()  # fmt: skip
+        return out
+
+    assert what_runs(host / "src") == [str(host), "None"]  # the host kit: unedited
+    assert what_runs(lab / "src") == [str(lab), "edited-by-a-worker"]  # the edited copy only
+    # so a runner started with PYTHONPATH=<host kit>/src never sees the worker's edit, and the
+    # guard refuses a kit that is itself under a mounted folder
+    with pytest.raises(HarnessError):
+        hostkit.check_not_mounted([lab], [str(tmp_path)])
