@@ -296,8 +296,8 @@ def run_stryker(
     per_ac = {a: sorted(s["mutant"] for s in survivors if a in s["acs"]) for a in by_ac}
     warning = (
         f"Stryker ran no test for {counts['unrun']} mutants that tests cover, so their result is "
-        "unknown, not 'survived'. Known with this Stryker and Vitest: tests inside describe() "
-        "blocks are not run per mutant; use top-level test() calls."
+        "unknown, not 'survived'. Stryker 9.6.1 with Vitest 5 did this for tests inside "
+        "describe() blocks; Stryker 10.1.1 does not. Check the installed version."
         if counts["unrun"]
         else None
     )

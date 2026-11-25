@@ -543,7 +543,8 @@ def test_stryker_mutants_it_never_ran_are_unknown_not_survivors(tmp_path):
     fake, _ = fake_stryker(report)
     rep = js_run(tmp_path, fake)
     assert rep["survived"] == 0 and rep["unrun"] == 2 and rep["survivors"] == []
-    assert "describe()" in rep["warning"] and rep["blocking"] is False
+    assert "describe()" in rep["warning"] and "10.1.1" in rep["warning"]
+    assert rep["blocking"] is False
     fake, _ = fake_stryker()
     assert (
         js_run(tmp_path / "again" if (tmp_path / "again").mkdir() is None else tmp_path, fake)[
@@ -554,7 +555,8 @@ def test_stryker_mutants_it_never_ran_are_unknown_not_survivors(tmp_path):
 
 
 @needs_stryker
-def test_real_stryker_tests_inside_describe_are_reported_as_unrun_not_as_survivors(tmp_path):
+def test_real_stryker_runs_tests_that_sit_inside_describe(tmp_path):
+    """Regression for Stryker 9.6.1 (0 tests per mutant for describe()): 10.1.1 runs them."""
     r = tmp_path / "jsrepo"
     r.mkdir()
     git(r, "init", "-q", "-b", "main")
@@ -570,4 +572,4 @@ def test_real_stryker_tests_inside_describe_are_reported_as_unrun_not_as_survivo
         "extra_tests": [],
     }
     m = _run_gates(js_gates_cfg(), r, base, head, impl, ["AC1"])["mutation"]
-    assert m["unrun"] >= 1 and m["warning"] and m["survived"] == 0, m
+    assert m["unrun"] == 0 and m["warning"] is None and m["killed"] >= 1, m
