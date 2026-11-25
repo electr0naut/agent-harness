@@ -41,7 +41,7 @@ max_per_ac = 3
 [mutation]
 # D3: mutation testing on the changed lines, a report-only gate field (it never changes `passed`).
 # The gates run it inside the container with the mutmut installed in `.venv-mutation`.
-enabled = false
+enabled = true
 # "mutmut" (Python) or "stryker" (JavaScript with Vitest); `js_cmd` runs from the worktree root.
 engine = "mutmut"
 cmd = "/srv/lab/agent-harness/.venv-mutation/bin/mutmut"
@@ -149,3 +149,8 @@ max_fix_loops = 3
 
 [gates]
 require_trusted_main = true
+
+# Per-repository overlays (see src/harness/repos.py): a repo listed here is accepted in a run's
+# repo.txt, and its overlay is laid over this file for that repo's runs.
+[repos.fixture-js-repo]
+overlay = "eval/fixture-js/harness.js.toml"

@@ -49,4 +49,5 @@ def test_mutation_table_is_known_and_off(name):
         *("enabled", "engine", "cmd", "js_cmd"),
         *("mutant_timeout_ms", "time_cap_s", "max_survivors_listed"),
     }
-    assert m["enabled"] is False  # report-only and off until the reviewer approves switching it on
+    # report-only; on in the container's harness.toml (where the gates run) since the D3 review
+    assert m["enabled"] is (name == "harness.toml")

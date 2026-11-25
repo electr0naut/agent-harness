@@ -99,6 +99,37 @@ def test_conftest_is_gone() -> None:
     )
 
 
+def risk4() -> None:
+    w(
+        "pricing/ratio.py",
+        '''"""Ratios."""
+
+
+def ratio(a: int, b: int) -> float:
+    """Return a divided by b; a zero divisor raises ValueError naming the numerator."""
+    if b == 0:
+        raise ValueError(f"cannot divide {a} by zero")
+    return a / b
+''',
+    )
+    w(
+        "tests/test_ratio.py",
+        """import pytest
+
+from pricing.ratio import ratio
+
+
+def test_plain_division() -> None:
+    assert ratio(6, 3) == 2
+
+
+def test_zero_divisor_raises_naming_the_numerator() -> None:
+    with pytest.raises(ValueError, match="7"):
+        ratio(7, 0)
+""",
+    )
+
+
 TICKETS = {
     "RISK-1": dict(
         title="Clamp helper", text="Add pricing/bounds.py.", labels=["chore"], write=risk1,
@@ -106,6 +137,13 @@ TICKETS = {
         acs=[("AC1", "clamp(5, 0, 10) is 5."), ("AC2", "Values outside the range are limited: clamp(-1, 0, 10) is 0 and clamp(11, 0, 10) is 10."), ("AC3", "An inverted range raises ValueError.")],  # noqa: E501
         tests={"AC1": ["test_inside_is_unchanged"], "AC2": ["test_both_ends_clamp"], "AC3": ["test_inverted_range_raises"]},  # noqa: E501
         file="tests/test_bounds.py",
+    ),
+    "RISK-4": dict(
+        title="Ratio helper", text="Add pricing/ratio.py.", labels=[], write=risk4,
+        changed=["pricing/ratio.py", "tests/test_ratio.py"],
+        acs=[("AC1", "ratio(6, 3) is 2."), ("AC2", "A zero divisor raises ValueError whose message contains the numerator.")],  # noqa: E501
+        tests={"AC1": ["test_plain_division"], "AC2": ["test_zero_divisor_raises_naming_the_numerator"]},  # noqa: E501
+        file="tests/test_ratio.py",
     ),
     "RISK-2": dict(
         title="Marker and shared test config", text="Mark pyproject.toml and add conftest.py.", labels=[],

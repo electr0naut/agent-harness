@@ -124,11 +124,16 @@ def run_python(
         for q in (wt / d).glob("*.py")
         if str(q.relative_to(wt)) not in keep
     )
+    skip = {".git", "mutants", "node_modules", "__pycache__", "setup.cfg", *dirs}
+    also = sorted(
+        e.name for e in wt.iterdir() if e.name not in skip and not e.name.startswith(".venv")
+    )  # tests may read README.md, pyproject.toml, fixtures: mutmut copies only what it is told to
     (wt / "setup.cfg").write_text(
         "[mutmut]\n"
         "source_paths =\n" + "".join(f"  {d}/\n" for d in dirs) + "do_not_mutate =\n"
         + "".join(f"  {o}\n" for o in others)
         + "pytest_add_cli_args_test_selection =\n  tests/\n"
+        + "also_copy =\n" + "".join(f"  {a}\n" for a in also)
     )  # fmt: skip
     started = time.monotonic()
     code, out = run(f"{cmd} run", wt, cap)
@@ -137,6 +142,11 @@ def run_python(
     status = parse_results(listing)
     if not status:
         return {"ran": True, "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}
+    unchecked = sum(1 for v in status.values() if v == "not checked")
+    if unchecked == len(status):  # mutmut's own baseline test run failed: nothing was tested
+        tail = " ".join(out.strip().splitlines()[-3:])[:300]
+        return {"ran": True, "engine": "mutmut", "blocking": False, "incomplete": incomplete,
+                "error": f"mutmut checked no mutant ({unchecked} not checked): {tail}"}  # fmt: skip
     by_ac = ac_for_tests(implement)
     deadline = started + cap * 1.5  # reading results is cheap but each `show` starts a process
     survivors, counts = [], {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0}

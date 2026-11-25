@@ -573,3 +573,24 @@ def test_real_stryker_runs_tests_that_sit_inside_describe(tmp_path):
     }
     m = _run_gates(js_gates_cfg(), r, base, head, impl, ["AC1"])["mutation"]
     assert m["unrun"] == 0 and m["warning"] is None and m["killed"] >= 1, m
+
+
+def test_a_run_where_mutmut_checked_nothing_is_an_error_not_a_zero(pkg):
+    results = (
+        "    pkg.calc.x_clamp__mutmut_1: not checked\n    pkg.calc.x_clamp__mutmut_2: not checked\n"
+    )
+    fake = FakeMutmut(results=results)
+    rep = run(pkg, fake)
+    assert "checked no mutant" in rep["error"] and rep["blocking"] is False
+    assert "survived" not in rep and "killed" not in rep
+
+
+def test_mutmut_gets_the_projects_top_level_files_so_tests_that_read_them_pass(pkg):
+    (pkg / "README.md").write_text("# x\n")
+    (pkg / "pyproject.toml").write_text("[project]\n")
+    (pkg / "tests").mkdir()
+    run(pkg, fake_for(pkg))
+    cfg = (pkg / "setup.cfg").read_text()
+    also = cfg.split("also_copy =")[1]
+    assert "README.md" in also and "pyproject.toml" in also and "tests" in also
+    assert "pkg" not in also.split()  # the source folder is mutated, not merely copied

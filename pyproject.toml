@@ -19,6 +19,7 @@ select = ["E", "F", "I", "B", "UP"]
 # the fixture `world` is imported from test_reviewer and then used as an argument
 "tests/test_fixloop.py" = ["F811"]
 "tests/test_risk.py" = ["F811"]
+"tests/test_repos.py" = ["F811"]
 "tests/test_mutation.py" = ["E501"]  # literal mutmut output and fixture code
 "tools/seed_fixfail.py" = ["E501"]
 "tools/seed_risk.py" = ["E501"]  # literal ticket text and card calls

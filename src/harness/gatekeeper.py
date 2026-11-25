@@ -13,14 +13,16 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import HarnessError, fixloop, trusted
+from . import HarnessError, fixloop, repos, trusted
 from .gates import run_cmd
 from .reviewer import KIT, RunFileError, Runner, attempts, read_run_files, save_attempts
 
 _STAGE_RE = re.compile(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ")
 
 
-def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path, branch: str = "") -> str:
+def gates_command(
+    cfg: dict, repo: Path, base: str, head: str, run: Path, branch: str = "", overlay: str = ""
+) -> str:
     template = cfg.get("gates", {}).get("gates_cmd")
     if not template:
         raise HarnessError("gates.gates_cmd is not set; refusing to run the gates on the host")
@@ -29,6 +31,7 @@ def gates_command(cfg: dict, repo: Path, base: str, head: str, run: Path, branch
         base=base,
         head=head,
         branch=branch,
+        overlay=overlay or repos.NO_OVERLAY,
         implement=run / "implement.json",
         acs=run / "readiness.json",
         report=run / "gates.json",
@@ -62,16 +65,20 @@ def run_gatekeeper_once(runner: Runner) -> str:
     save_attempts(runner.kit, seen)
     run = runner.kit / "work" / "runs" / key
     try:  # nothing from the run folder is used before it is validated against the trusted repo
-        repo, head, base = read_run_files(run, key, runner.kit, runner.default_repo)
+        repo, head, base = read_run_files(
+            run, key, runner.kit, runner.default_repo, tuple(repos.registry(runner.base_cfg))
+        )
         runner.attach(repo, head)
         if not trusted.has_commit(runner.tr, base):
             raise RunFileError("base.txt names a commit that is not in the repository")
         tmain = trusted.trusted_main(runner.tr)
         if base != tmain:
             raise RunFileError(f"base {base[:10]} is not the trusted main {tmain[:10]}")
+        overlay = repos.overlay_path(runner.base_cfg, repo, runner.kit)
         cmd = gates_command(
-            runner.cfg, repo, base, runner.sha, run, head
-        )  # the validated commit, not the branch name
+            runner.cfg, repo, base, runner.sha, run, head,
+            str(overlay or runner.kit / repos.NO_OVERLAY),  # absolute: the container's cwd differs
+        )  # fmt: skip  # the validated commit, not the branch name
     except RunFileError as exc:
         runner.kanban(["block", cid, "--kind", "needs_input", f"gatekeeper runner: {exc}"])
         return f"blocked {cid}"

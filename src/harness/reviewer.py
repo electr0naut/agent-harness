@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, fixloop, queue, risk, trusted
+from . import HarnessError, fixloop, queue, repos, risk, trusted
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
@@ -201,12 +201,15 @@ _BRANCH = re.compile(r"(harness|variant)/[A-Z0-9-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
-def read_run_files(run_dir: Path, key: str, kit: Path, default_repo: Path) -> tuple[Path, str, str]:
+def read_run_files(
+    run_dir: Path, key: str, kit: Path, default_repo: Path, extra_repos: tuple[str, ...] = ()
+) -> tuple[Path, str, str]:
     """(repo, head branch, base sha) from files a container worker could have written.
 
     Nothing from them reaches git or the filesystem until it passes these checks.
     """
-    candidates = [kit / "work" / n for n in ("fixture-repo", "variant-repo")] + [default_repo]
+    names = ("fixture-repo", "variant-repo", *extra_repos)
+    candidates = [kit / "work" / n for n in dict.fromkeys(names)] + [default_repo]
     for c in candidates:  # work/ is writable from the container: a symlink could redirect us
         if c.is_symlink():
             raise RunFileError(f"{c.name} is a symlink; refusing to use it as a repository")
@@ -435,6 +438,7 @@ class Runner:
     ):
         self.trusted_root = trusted_root
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
+        self.base_cfg = cfg  # `cfg` becomes base plus the repo's overlay once a run is attached
         self.repo, self.default_repo, self.kit = repo, repo, kit
         self.cost = 0.0
 
@@ -505,6 +509,7 @@ class Runner:
     def attach(self, repo: Path, head: str) -> None:
         """Copy `head` into the trusted repo: the host never runs git in the work repo."""
         self.repo, self.head = repo, head
+        self.cfg = repos.effective(self.base_cfg, repo, self.kit)
         self.tr = trusted.ensure(repo, self.trusted_root)
         self.sha = trusted.fetch_branch(self.tr, repo, head)
 
@@ -605,7 +610,9 @@ class Runner:
 
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
-        self.repo, self.head, base = read_run_files(run_dir, key, self.kit, self.default_repo)
+        self.repo, self.head, base = read_run_files(
+            run_dir, key, self.kit, self.default_repo, tuple(repos.registry(self.base_cfg))
+        )
         self.base = base
         self.attach(self.repo, self.head)
         if not trusted.has_commit(self.tr, base):

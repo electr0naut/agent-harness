@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError, queue, risk, trusted
+from . import HarnessError, queue, repos, risk, trusted
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
@@ -77,13 +77,19 @@ def order(tickets: list[Ticket], allow_external: bool = False) -> list[Ticket]:
     return done
 
 
-def test_id_text(kit: Path) -> tuple[str, str, str]:
+def repo_config(kit: Path, repo: Path | None = None) -> dict:
+    """harness.toml with the repo's overlay laid over it (empty when the file is unreadable)."""
+    try:
+        cfg = tomllib.loads((kit / "harness.toml").read_text())
+    except (OSError, ValueError):
+        return {}
+    return repos.effective(cfg, repo, kit) if repo else cfg
+
+
+def test_id_text(kit: Path, repo: Path | None = None) -> tuple[str, str, str]:
     """How the prompts name the collect command and a sample test id, from `[commands]`
     (`collect_display`, `id_example`, `id_kind`); pytest wording when the config says nothing."""
-    try:
-        commands = tomllib.loads((kit / "harness.toml").read_text()).get("commands", {})
-    except (OSError, ValueError):
-        commands = {}
+    commands = repo_config(kit, repo).get("commands", {})
     return (
         commands.get("collect_display", "pytest --collect-only -q"),
         commands.get("id_example", "tests/test_money.py::test_add"),
@@ -91,10 +97,19 @@ def test_id_text(kit: Path) -> tuple[str, str, str]:
     )
 
 
+def link_deps(repo: Path, cfg: dict) -> None:
+    """Give the work repo the installed dependencies (`commands.deps_dir`) as a gitignored
+    `node_modules` link, so a worker can run the project's own tests there."""
+    deps = cfg.get("commands", {}).get("deps_dir")
+    link = repo / "node_modules"
+    if deps and Path(deps).is_dir() and not link.exists() and not link.is_symlink():
+        link.symlink_to(deps)
+
+
 def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
     run = kit / "work" / "runs" / t.key
     sch = kit / "schemas"
-    collect_text, id_example, id_kind = test_id_text(kit)
+    collect_text, id_example, id_kind = test_id_text(kit, repo)
     common = (
         f"Ticket {t.key}: {t.title}. The ticket text is in the parent task results.\n"
         f"Work folder for this ticket's JSON files: {run} (create it if missing).\n"
@@ -175,6 +190,7 @@ def load(
     cdir = kit / "work" / "cards"
     if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
         trusted.init_or_sync(repo, kit / "work", trusted_root)
+        link_deps(repo, repo_config(kit, repo))
     if not dry_run:
         queue.write_queue(order(tickets, allow_external=True), trusted_root)
         risk.record_labels(tickets, trusted_root)  # host-only: the review's tier reads them
@@ -187,6 +203,9 @@ def load(
             cards[t.key] = {s: f"<{t.key}:{s}>" for s in ["ticket", *STAGES]}
             continue
         tdir.mkdir(parents=True, exist_ok=True)
+        rdir = kit / "work" / "runs" / t.key  # the runner reads the repository from here
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "repo.txt").write_text(f"{repo}\n")
         (tdir / "ticket.md").write_text(f"# {t.key}: {t.title}\n\n{t.body}\n")
         ids["ticket"] = create_card(
             kanban, f"{t.key}: {t.title}", tdir / "ticket.md", f"{t.key}:ticket"

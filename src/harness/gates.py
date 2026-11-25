@@ -25,7 +25,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import HarnessError, mutation
+from . import HarnessError, mutation, repos
 
 DEFAULT_TIMEOUT_S = 600
 # Never run a hook or fsmonitor command that a repository's own .git/config or hooks dir names.
@@ -357,9 +357,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--implement", required=True)
     ap.add_argument("--acs", required=True, help="readiness.json from triage (source of truth)")
     ap.add_argument("--report")
+    ap.add_argument("--overlay", help="a per-repository TOML laid over --config (see repos.py)")
     args = ap.parse_args(argv)
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
+        if args.overlay:
+            cfg = repos.merge(cfg, repos.load_overlay(Path(args.overlay)))
         implement = json.loads(Path(args.implement).read_text())
         readiness = json.loads(Path(args.acs).read_text())
         acs = [c["id"] for c in readiness["acceptance_criteria"]]
