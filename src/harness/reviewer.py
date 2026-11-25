@@ -457,7 +457,9 @@ class Runner:
         def none(res: dict, why: str) -> dict:
             return {"finding_id": f["id"], "proven": None, "note": why, **res}
 
-        with worktree(self.tr, self.sha, prove_dir, deps_dir(self.cfg)) as scratch:
+        with worktree(
+            self.tr, self.sha, prove_dir
+        ) as scratch:  # no deps link: the prover can write here
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
                 "test style, in one new file under tests/. You cannot run it; it will be run for you. "  # noqa: E501

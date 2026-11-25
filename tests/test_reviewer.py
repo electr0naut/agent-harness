@@ -780,3 +780,31 @@ def test_gates_get_the_validated_sha_and_never_a_stale_report(world, monkeypatch
     assert sha == git(repo, "rev-parse", "harness/PRC-1")
     assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
     assert seen["cmd"].split()[2] == "harness/PRC-1"  # the branch rides along for the lineage check
+
+
+def test_dependencies_are_linked_only_into_the_clean_worktree(world, tmp_path):
+    """The prover can write in the scratch worktree, so a shared node_modules must not be
+    reachable from it; the copied test runs in the clean one, which does get the link."""
+    deps = tmp_path / "deps"
+    deps.mkdir()
+    (deps / "marker").write_text("x")
+    world[3]["commands"]["deps_dir"] = str(deps)
+    seen = {}
+    inner = fake_claude()
+
+    def spy(prompt, schema, cwd, tools):
+        if "refutations" not in schema["properties"]:
+            seen["scratch_has_deps"] = (Path(cwd) / "node_modules").exists()
+        return inner(prompt, schema, cwd, tools)
+
+    r, k, _ = runner(world, [], claude=spy)
+    r.attach(r.repo, "harness/PRC-1")
+    real = r.proof_command
+
+    def spy_cmd(cwd, xml):
+        seen["clean_has_deps"] = (Path(cwd) / "node_modules" / "marker").is_file()
+        return real(cwd, xml)
+
+    r.proof_command = spy_cmd
+    assert r.prove(FINDING)["proven"] is True
+    assert seen == {"scratch_has_deps": False, "clean_has_deps": True}
