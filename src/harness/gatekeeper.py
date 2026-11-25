@@ -68,7 +68,9 @@ def run_gatekeeper_once(runner: Runner) -> str:
         tmain = trusted.trusted_main(runner.tr)
         if base != tmain:
             raise RunFileError(f"base {base[:10]} is not the trusted main {tmain[:10]}")
-        cmd = gates_command(runner.cfg, repo, base, head, run)
+        cmd = gates_command(
+            runner.cfg, repo, base, runner.sha, run
+        )  # the validated commit, not the branch name
     except RunFileError as exc:
         runner.kanban(["block", cid, "--kind", "needs_input", f"gatekeeper runner: {exc}"])
         return f"blocked {cid}"

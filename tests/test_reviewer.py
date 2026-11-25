@@ -758,3 +758,24 @@ def test_gatekeeper_attempt_is_not_repeated(world):
 
 def test_failing_fields_names_the_failures():
     assert "missing_acs" in failing_fields({"passed": False, "missing_acs": ["AC1"], "ok": []})
+
+
+def test_gates_get_the_validated_sha_and_never_a_stale_report(world, monkeypatch):
+    import harness.gatekeeper as gk
+
+    kit, repo, run, cfg = world
+    (run / "gates.json").write_text(json.dumps({"passed": True}))  # left by an earlier attempt
+    r, k = gate_runner(world, 2)
+    seen = {}
+
+    def crash(cmd, cwd, timeout, subs=None):  # the gates crash before writing a report
+        seen["cmd"], seen["report_existed"] = cmd, (run / "gates.json").exists()
+        return 2, "boom"
+
+    monkeypatch.setattr(gk, "run_cmd", crash)
+    r.cfg["gates"]["gates_cmd"] = "echo {head} {report}"
+    assert run_gatekeeper_once(r) == "failed t_g"  # the old passing report was not used
+    assert seen["report_existed"] is False and "complete" not in [c[0] for c in k.calls]
+    sha = seen["cmd"].split()[1]
+    assert sha == git(repo, "rev-parse", "harness/PRC-1")
+    assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha)
