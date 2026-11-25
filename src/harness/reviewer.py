@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import HarnessError, trusted
-from .gates import run_cmd, worktree
+from .gates import GIT_SAFE, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")
 SCHEMA_DIR = KIT / "schemas"
@@ -46,7 +46,7 @@ class BudgetError(HarnessError):
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(repo), *GIT_SAFE, *args], capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
         raise HarnessError(f"git {' '.join(args)} failed in {repo}: {proc.stderr.strip()}")
@@ -57,7 +57,9 @@ def changed_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
     """{file: lines added or changed in head}, from `git diff -U0` hunk headers."""
     out: dict[str, set[int]] = {}
     current = None
-    for line in _git(repo, "diff", "-U0", base, head).splitlines():
+    for line in _git(
+        repo, "diff", "--no-ext-diff", "--no-textconv", "-U0", base, head
+    ).splitlines():
         if line.startswith("+++ b/"):
             current = line[6:]
             out.setdefault(current, set())
@@ -156,13 +158,6 @@ def read_run_files(run_dir: Path, key: str, kit: Path, default_repo: Path) -> tu
     base = (run_dir / "base.txt").read_text().strip()
     if not _SHA.fullmatch(base):
         raise RunFileError("base.txt is not a 40-character commit sha")
-    check = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "-e", f"{base}^{{commit}}"],
-        capture_output=True,
-        check=False,
-    )
-    if check.returncode != 0:
-        raise RunFileError("base.txt names a commit that is not in the repository")
     return repo, head, base
 
 
@@ -218,14 +213,6 @@ def advance_main(
     repo: Path, key: str, base: str, work_dir: Path, trusted_root: Path | None = None
 ) -> None:
     """Approve `harness/<KEY>`: move the host-only trusted `main`, then mirror it into the work repo."""  # noqa: E501
-    head_ref = subprocess.run(
-        ["git", "-C", str(repo), "symbolic-ref", "-q", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
-    if head_ref == "refs/heads/main":
-        raise HarnessError("main is checked out in the fixture repo; refusing to move it")
     trusted.approve(repo, work_dir, key, base, trusted_root)
 
 
@@ -270,7 +257,7 @@ def filter_findings(findings: list[dict], cfg: dict, changed: dict[str, set[int]
 
 
 def excerpt(repo: Path, head: str, file: str, line: int, radius: int = 20) -> str:
-    lines = _git(repo, "show", f"{head}:{file}").splitlines()
+    lines = _git(repo, "show", "--no-textconv", f"{head}:{file}").splitlines()
     lo, hi = max(0, line - 1 - radius), min(len(lines), line + radius)
     return "\n".join(f"{n + 1}: {lines[n]}" for n in range(lo, hi))
 
@@ -334,9 +321,9 @@ class Runner:
             "\n\nAcceptance criteria:\n"
             + criteria
             + f"\n\nFinding: {json.dumps(f)}\n\nCode around the finding (head):\n"
-            + excerpt(self.repo, self.head, f["file"], f["line"])
+            + excerpt(self.tr, self.sha, f["file"], f["line"])
         )
-        with worktree(self.repo, self.head, self.kit / "work" / "prove") as wt:
+        with worktree(self.tr, self.sha, self.kit / "work" / "prove") as wt:
             res = self._claude(prompt, schema, wt, ["Read"])  # reading executes nothing
         validate(res, schema)
         for r in res["refutations"]:
@@ -348,6 +335,12 @@ class Runner:
             "reason": "no verdict returned",
             "counter_evidence": "",
         }
+
+    def attach(self, repo: Path, head: str) -> None:
+        """Copy `head` into the trusted repo: the host never runs git in the work repo."""
+        self.repo, self.head = repo, head
+        self.tr = trusted.ensure(repo, self.trusted_root)
+        self.sha = trusted.fetch_branch(self.tr, repo, head)
 
     def proof_command(self, cwd: Path, xml: Path) -> str:
         """The proving test runs inside the container (as `hermes`), never on the host."""
@@ -372,7 +365,7 @@ class Runner:
         def none(res: dict, why: str) -> dict:
             return {"finding_id": f["id"], "proven": None, "note": why, **res}
 
-        with worktree(self.repo, self.head, prove_dir) as scratch:
+        with worktree(self.tr, self.sha, prove_dir) as scratch:
             prompt = (
                 "Write the smallest test that FAILS on this code if the finding is true, in the project's "  # noqa: E501
                 "test style, in one new file under tests/. You cannot run it; it will be run for you. "  # noqa: E501
@@ -385,7 +378,7 @@ class Runner:
             tid, tfile = res["test_id"], res["test_file"]
             if tid.startswith("-") or tid.split("::")[0] != tfile:
                 return none(res, "test_id does not belong to test_file")
-            with worktree(self.repo, self.head, prove_dir) as clean:
+            with worktree(self.tr, self.sha, prove_dir) as clean:
                 src = safe_rel_path(scratch, tfile, globs)
                 dest = safe_rel_path(clean, tfile, globs)
                 if src is None or dest is None or not src.is_file():
@@ -404,9 +397,14 @@ class Runner:
     def review(self, key: str, run_dir: Path) -> dict:
         self.repo, self.head, base = read_run_files(run_dir, key, self.kit, self.default_repo)
         self.base = base
+        self.attach(self.repo, self.head)
+        if not trusted.has_commit(self.tr, base):
+            raise RunFileError("base.txt names a commit that is not in the repository")
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
-        diff = _git(self.repo, "diff", "-U5", base, self.head)[:60000]
+        diff = _git(self.tr, "diff", "--no-ext-diff", "--no-textconv", "-U5", base, self.sha)[
+            :60000
+        ]
         find_schema = load_schema("findings", self.kit)
         prompt = (
             f"Review this diff against the acceptance criteria.\n\n{criteria}\n\nDiff:\n{diff}\n\n"
@@ -415,7 +413,7 @@ class Runner:
         found = parse_json_object(self.find(prompt))
         validate(found, find_schema)
         kept, dropped = filter_findings(
-            found["findings"], self.cfg, changed_lines(self.repo, base, self.head)
+            found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
         )
         refutations, proofs, skipped = {}, {}, []
         for f in kept:

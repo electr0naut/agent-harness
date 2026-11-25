@@ -244,7 +244,7 @@ def test_idle_when_no_ready_card(world):
 def test_prove_refuses_paths_outside_the_worktree(world, bad, tmp_path):
     kit, repo, run, cfg = world
     r, k, _ = runner(world, [FINDING], claude=fake_claude(test_file=bad, test_id=f"{bad}::t"))
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     proof = r.prove(FINDING)
     assert proof["proven"] is None
     assert not (repo / "x.py").exists() and not (tmp_path / "x.py").exists()
@@ -252,10 +252,10 @@ def test_prove_refuses_paths_outside_the_worktree(world, bad, tmp_path):
 
 def test_prove_refuses_test_id_with_dash_or_other_file(world):
     r, k, _ = runner(world, [FINDING], claude=fake_claude(test_id="-p evil::t"))
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     assert r.prove(FINDING)["proven"] is None
     r2, _, _ = runner(world, [FINDING], claude=fake_claude(test_id="tests/other.py::test_half"))
-    r2.head = "harness/PRC-1"
+    r2.attach(r2.repo, "harness/PRC-1")
     assert r2.prove(FINDING)["proven"] is None
 
 
@@ -265,7 +265,7 @@ def test_a_crashing_proof_test_is_not_proof(world):
         [FINDING],
         claude=fake_claude(body="def test_half():\n    assert undefined_name == 1\n"),
     )
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     proof = r.prove(FINDING)
     assert proof["proven"] is None and "NameError" in proof["note"]
     # a crashing test must not become a "proven" defect; the finding still stands unproven
@@ -281,14 +281,14 @@ def test_a_crashing_proof_test_is_not_proof(world):
 
 def test_assertion_failure_is_proof(world):
     r, k, run = runner(world, [FINDING])
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     assert r.prove(FINDING)["proven"] is True
 
 
 def test_exception_named_in_the_finding_counts(world):
     body = "def test_half():\n    raise ZeroDivisionError('x')\n"
     r, k, run = runner(world, [FINDING], claude=fake_claude(body=body))
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     f = {**FINDING, "failure": "half(0) raises ZeroDivisionError"}
     assert r.prove(f)["proven"] is True
 
@@ -380,14 +380,6 @@ def test_tickets_advance_the_trusted_main_in_order(world):
     git(repo, "commit", "-q", "-m", "two")
     trusted.approve(repo, kit / "work", "PRC-2", first, kit.parent / "trusted")
     assert git(tr, "rev-parse", "main") == git(repo, "rev-parse", "harness/PRC-2")
-
-
-def test_main_checked_out_is_refused(world):
-    kit, repo, run, cfg = world
-    git(repo, "checkout", "-q", "main")
-    r, k, _ = runner(world, [])
-    assert r.run_once() == "blocked t_9"
-    assert "checked out" in k.calls[-1][-1]
 
 
 def test_budget_skipped_high_finding_blocks_and_main_stays(world):
@@ -509,7 +501,7 @@ def test_prove_uses_the_configured_container_command_and_no_bash(world):
         return inner(prompt, schema, cwd, tools)
 
     r, k, _ = runner(world, [], claude=spy)
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     assert r.prove(FINDING)["proven"] is True
     assert seen["tools"] == ["Read", "Write", "Edit"]
     assert r.proof_command(Path("/w"), Path("/x.xml")).endswith("--junitxml=/x.xml")
@@ -518,7 +510,7 @@ def test_prove_uses_the_configured_container_command_and_no_bash(world):
 def test_proof_command_fails_closed_without_prove_cmd(world, monkeypatch):
     del world[3]["review"]["prove_cmd"]
     r, k, _ = runner(world, [])
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     ran = []
     monkeypatch.setattr(reviewer, "run_cmd", lambda *a, **kw: ran.append(a) or (0, ""))
     with pytest.raises(HarnessError, match="prove_cmd"):
@@ -561,6 +553,39 @@ def test_refuter_gets_read_only_tools_and_a_checkout_of_head(world):
         return inner(prompt, schema, cwd, tools)
 
     r, k, _ = runner(world, [FINDING], claude=spy)
-    r.head = "harness/PRC-1"
+    r.attach(r.repo, "harness/PRC-1")
     r.refute(FINDING, "AC1: x")
     assert seen == {"tools": ["Read"], "has_file": True}
+
+
+def _booby_trap(repo, marker):
+    """A work repo that runs a command on checkout, fsmonitor and diff textconv if git lets it."""
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\ntouch {marker}.hook\n")
+    hook.chmod(0o755)
+    fsm = repo / ".git" / "fsm.sh"
+    fsm.write_text(f"#!/bin/sh\ntouch {marker}.fsmonitor\n")
+    fsm.chmod(0o755)
+    textconv = repo / ".git" / "tc.sh"
+    textconv.write_text(f'#!/bin/sh\ntouch {marker}.textconv\ncat "$1"\n')
+    textconv.chmod(0o755)
+    with (repo / ".git" / "config").open("a") as f:
+        f.write(f'[core]\n\tfsmonitor = {fsm}\n[diff "x"]\n\ttextconv = {textconv}\n')
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("*.py diff=x\n")
+
+
+def test_repo_code_in_the_work_repos_git_dir_never_runs_on_the_host(world, tmp_path):
+    kit, repo, run, cfg = world
+    marker = tmp_path / "pwned"
+    _booby_trap(repo, marker)
+    r, k, _ = runner(world, [FINDING])  # full pass: fetch, diff, refute, prove, approve
+    assert r.run_once() in ("blocked t_9", "completed t_9")
+    assert (kit / "work" / "runs" / "PRC-1" / "review.json").exists()
+    assert not list(tmp_path.glob("pwned.*")), "a hook, fsmonitor or textconv command ran"
+    # the same for a clean review that approves and mirrors main back into the work repo
+    r2, k2, _ = runner(world, [])
+    k2.cards = [{"id": "t_10", "title": "PRC-1 · reviewer"}]
+    assert r2.run_once() == "completed t_10"
+    assert not list(tmp_path.glob("pwned.*"))

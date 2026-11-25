@@ -28,11 +28,13 @@ from pathlib import Path
 from . import HarnessError
 
 DEFAULT_TIMEOUT_S = 600
+# Never run a hook or fsmonitor command that a repository's own .git/config or hooks dir names.
+GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(repo), *GIT_SAFE, *args], capture_output=True, text=True, check=False
     )
     if proc.returncode != 0:
         raise HarnessError(
@@ -54,13 +56,15 @@ def worktree(repo: Path, sha: str, parent: Path | None = None) -> Iterator[Path]
         yield path
     finally:
         subprocess.run(
-            ["git", "-C", str(repo), "worktree", "remove", "--force", str(path)],
+            ["git", "-C", str(repo), *GIT_SAFE, "worktree", "remove", "--force", str(path)],
             capture_output=True,
             check=False,
         )
         shutil.rmtree(root, ignore_errors=True)
         subprocess.run(
-            ["git", "-C", str(repo), "worktree", "prune"], capture_output=True, check=False
+            ["git", "-C", str(repo), *GIT_SAFE, "worktree", "prune"],
+            capture_output=True,
+            check=False,
         )
 
 
@@ -85,7 +89,9 @@ def run_cmd(
 def changed_files(repo: Path, base: str, head: str) -> list[tuple[str, str]]:
     """(status letter, path-in-head) pairs from `git diff --name-status`."""
     rows: list[tuple[str, str]] = []
-    for line in _git(repo, "diff", "--name-status", base, head).splitlines():
+    for line in _git(
+        repo, "diff", "--no-ext-diff", "--no-textconv", "--name-status", base, head
+    ).splitlines():
         parts = line.split("\t")
         status = parts[0][0]
         rows.append((status, parts[-1]))

@@ -67,6 +67,10 @@ def _git(repo: Path, *args: str) -> str:
             "-C",
             str(repo),
             "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
             "user.name=harness",
             "-c",
             "user.email=harness@localhost",
@@ -114,7 +118,9 @@ def prepare(variant_id: str, kit: Path = KIT, repo: Path | None = None) -> dict:
     _git(repo, "checkout", "-q", "main")
     for name in (f"variant-base/{variant_id}", f"variant/{variant_id}"):
         subprocess.run(
-            ["git", "-C", str(repo), "branch", "-D", name], capture_output=True, check=False
+            ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", "branch", "-D", name],
+            capture_output=True,
+            check=False,
         )
     _git(repo, "checkout", "-q", "-B", f"variant-base/{variant_id}", "main")
     for t in before:
