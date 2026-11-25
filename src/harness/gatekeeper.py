@@ -77,6 +77,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
     except (HarnessError, OSError) as exc:
         runner.kanban(["block", cid, "--kind", "transient", f"gatekeeper runner failed: {exc}"])
         return f"failed {cid}"
+    (run / "gates.json").unlink(missing_ok=True)  # never read a report from an earlier attempt
     runner.kanban(
         ["claim", cid, "--ttl", str(runner.cfg.get("review", {}).get("claim_ttl_s", 1800))]
     )
