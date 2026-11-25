@@ -4,6 +4,9 @@ Description=Harness host reviewer runner (one pass)
 [Service]
 Type=oneshot
 Environment=PATH=/home/ubay/.local/bin:/usr/local/bin:/usr/bin:/bin
-WorkingDirectory=/srv/lab/agent-harness
-ExecStart=/srv/lab/agent-harness/.venv/bin/python -m harness.reviewer
+# The host runner runs from the host-only kit that tools/deploy_host_kit.py installs, never from
+# /srv/lab (the container mounts it and workers can edit it).
+Environment=PYTHONPATH=%h/.local/share/agent-harness/kit/src
+WorkingDirectory=%h/.local/share/agent-harness/kit
+ExecStart=%h/.local/share/agent-harness/kit/.venv/bin/python -P -m harness.reviewer
 TimeoutStartSec=3600

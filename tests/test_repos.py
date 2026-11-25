@@ -71,6 +71,7 @@ def test_attach_applies_the_repos_overlay_and_keeps_the_base(world):
     (kit / "o.toml").write_text('[commands]\nid_sep = " > "\n')
     cfg["repos"] = {repo.name: {"overlay": "o.toml"}}
     r, k, _ = runner(world, [])
+    r.code_root = kit  # overlays come from the code root, here the test's own folder
     r.attach(repo, "harness/PRC-1")
     assert r.cfg["commands"]["id_sep"] == " > " and r.base_cfg["commands"].get("id_sep") is None
 

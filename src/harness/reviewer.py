@@ -24,11 +24,13 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, fixloop, queue, repos, risk, trusted
+from . import HarnessError, fixloop, hostkit, queue, repos, risk, trusted
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
-KIT = Path("/srv/lab/agent-harness")
-SCHEMA_DIR = KIT / "schemas"
+KIT = Path("/srv/lab/agent-harness")  # the work folder lives here; the CODE does not have to
+CODE_ROOT = (
+    hostkit.code_root()
+)  # where this package was loaded from: schemas and config come from here
 Kanban = Callable[[list[str]], str]
 Find = Callable[[str], str]
 Claude = Callable[[str, dict, Path | None, list[str] | None], tuple[dict, float]]
@@ -231,8 +233,8 @@ def read_run_files(
     return repo, head, base
 
 
-def load_schema(name: str, kit: Path = KIT) -> dict:
-    return json.loads((kit / "schemas" / f"{name}.json").read_text())
+def load_schema(name: str, code_root: Path = CODE_ROOT) -> dict:
+    return json.loads((code_root / "schemas" / f"{name}.json").read_text())
 
 
 def safe_rel_path(root: Path, rel: str, globs: list[str]) -> Path | None:
@@ -435,11 +437,13 @@ class Runner:
         repo: Path,
         kit: Path = KIT,
         trusted_root: Path | None = None,
+        code_root: Path | None = None,
     ):
         self.trusted_root = trusted_root
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
         self.base_cfg = cfg  # `cfg` becomes base plus the repo's overlay once a run is attached
         self.repo, self.default_repo, self.kit = repo, repo, kit
+        self.code_root = code_root or CODE_ROOT  # schemas and overlays: never from the work folder
         self.cost = 0.0
 
     # --- claude steps ---
@@ -457,7 +461,7 @@ class Runner:
         return result
 
     def refute(self, f: dict, criteria: str) -> dict:
-        schema = load_schema("refutations", self.kit)
+        schema = load_schema("refutations", self.code_root)
         prompt = (
             "You are a different reviewer. Try to REFUTE this finding. The repository is your working "  # noqa: E501
             "directory: read the files the finding's file imports before you decide (a rule may be "  # noqa: E501
@@ -509,7 +513,7 @@ class Runner:
     def attach(self, repo: Path, head: str) -> None:
         """Copy `head` into the trusted repo: the host never runs git in the work repo."""
         self.repo, self.head = repo, head
-        self.cfg = repos.effective(self.base_cfg, repo, self.kit)
+        self.cfg = repos.effective(self.base_cfg, repo, self.code_root)
         self.tr = trusted.ensure(repo, self.trusted_root)
         self.sha = trusted.fetch_branch(self.tr, repo, head)
 
@@ -527,7 +531,7 @@ class Runner:
         Everything in the model's answer (paths, test id) is untrusted: paths must stay inside the
         worktrees and match the test globs; the outcome must be a real assertion failure.
         """
-        schema = load_schema("proof", self.kit)
+        schema = load_schema("proof", self.code_root)
         globs = self.cfg["commands"].get("test_globs", ["tests/*"])
         tools = ["Read", "Write", "Edit"]  # no Bash: the test runs later, in the container
         prove_dir = self.kit / "work" / "prove"
@@ -627,7 +631,7 @@ class Runner:
         diff = _git(self.tr, "diff", "--no-ext-diff", "--no-textconv", "-U5", base, self.sha)[
             :60000
         ]
-        find_schema = load_schema("findings", self.kit)
+        find_schema = load_schema("findings", self.code_root)
         prompt = (
             f"Review this diff against the acceptance criteria.\n\n{criteria}\n\nDiff:\n{diff}\n\n"
             f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
@@ -867,9 +871,17 @@ def make_claude(cfg: dict) -> Claude:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="harness.reviewer")
-    ap.add_argument("--config", default=str(KIT / "harness.host.toml"))
+    ap.add_argument("--config", default=str(CODE_ROOT / "harness.host.toml"))
     ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
+    ap.add_argument("--local", default=str(hostkit.LOCAL_CONFIG), help="host-only overrides")
     args = ap.parse_args(argv)
+    try:  # the host runner must run only code and config that a container worker cannot edit
+        local = hostkit.read_local(Path(args.local))
+        hostkit.guard([Path(args.config)], local)
+    except HarnessError as exc:
+        print(f"harness.reviewer refuses to start: {exc}", file=sys.stderr)
+        return 2
+    print(f"harness.reviewer: kit {CODE_ROOT} @ {hostkit.reviewed_sha()}")
     lock = open(KIT / "work" / "reviewer.lock", "a+")  # noqa: SIM115 (held for the process lifetime)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -878,6 +890,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
+        cfg.setdefault("host", {}).update(local.get("host", {}))
         try:  # a bounced ticket must not hold the queue; never let this stop the review
             for line in queue.relink_bounced(hermes_kanban):
                 print(line)
@@ -885,7 +898,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"queue relink skipped: {exc}", file=sys.stderr)
         from .gatekeeper import main_pass  # late import: gatekeeper builds on this module
 
-        out = main_pass(Runner(cfg, hermes_kanban, qwen_find, make_claude(cfg), Path(args.repo)))
+        out = main_pass(
+            Runner(
+                cfg,
+                hermes_kanban,
+                qwen_find,
+                make_claude(cfg),
+                Path(args.repo),
+                code_root=CODE_ROOT,
+            )
+        )
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
         return 2
