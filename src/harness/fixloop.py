@@ -192,16 +192,73 @@ def fix_pass_test_violations(
     if not entries:
         return []
     globs = runner.cfg.get("commands", {}).get("test_globs", ["tests/*"])
-    return base_tests_changed(runner.tr, base, entries[0]["head"], head, globs)
+    touched = base_tests_changed(runner.tr, base, entries[0]["head"], head, globs)
+    approved = approved_test_files(key, base, head, root)
+    return [f for f in touched if f not in approved]
+
+
+def approved_test_files(key: str, base: str, head: str, root: Path | None = None) -> set[str]:
+    """Files a person approved editing for exactly (key, base, head) (D13). Nothing else matches:
+    not another head, not another base, not another file."""
+    out: set[str] = set()
+    for e in read_ledger(root):
+        if (
+            is_approval(e)
+            and e.get("key") == key
+            and e.get("base") == base
+            and e.get("head") == head
+        ):
+            out.update(e.get("files") or [])
+    return out
+
+
+def record_test_edit_approval(
+    key: str,
+    base: str,
+    head: str,
+    files: list[str],
+    reason: str,
+    root: Path | None = None,
+    now: str | None = None,
+) -> dict:
+    """Append an `approved_test_edit` entry. The operator runs this after a review file approves
+    the exact edit. It is not a fix pass and never counts toward a budget. Refused: no reason, no
+    files, or a base or head that is not a full commit sha."""
+    keys.check_key(key)
+    if not reason or not reason.strip():
+        raise HarnessError("an approved test edit needs a reason (--reason)")
+    if not files:
+        raise HarnessError("an approved test edit needs the files it covers (--files)")
+    for what, sha in (("base", base), ("head", head)):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+            raise HarnessError(f"an approved test edit needs the {what} as a 40-character sha")
+    entry = {
+        "key": key,
+        "approved_test_edit": True,
+        "base": base,
+        "head": head,
+        "files": sorted(set(files)),
+        "reason": reason.strip(),
+        "at": now or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    write_ledger([*read_ledger(root), entry], root)
+    return entry
 
 
 def passes_used(key: str, root: Path | None = None) -> int:
     """Every pass ever recorded for `key`: used to number the cards, never to decide a budget."""
-    return sum(1 for e in read_ledger(root) if e["key"] == key and not is_reset(e))
+    return sum(
+        1 for e in read_ledger(root) if e["key"] == key and not is_reset(e) and not is_approval(e)
+    )
 
 
 def is_reset(entry: dict) -> bool:
     return entry.get("reset") is True
+
+
+def is_approval(entry: dict) -> bool:
+    """An `approved_test_edit` entry (D13): a person's decision, not a fix pass."""
+    return entry.get("approved_test_edit") is True
 
 
 def attempt_entries(key: str, base: str | None, root: Path | None = None) -> list[dict]:
@@ -211,6 +268,8 @@ def attempt_entries(key: str, base: str | None, root: Path | None = None) -> lis
     out: list[dict] = []
     for e in read_ledger(root):
         if e["key"] != key:
+            continue
+        if is_approval(e):
             continue
         if is_reset(e):
             if e.get("base") == base:
