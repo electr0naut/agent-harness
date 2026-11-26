@@ -11,6 +11,7 @@ It changes nothing in the fix-lens repository or its trusted main.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -23,6 +24,10 @@ OUT = PD / "docs" / "agent-harness" / "fix-lens" / "runs"
 TRUSTED = Path.home() / ".local" / "state" / "agent-harness" / "trusted" / "fix-lens.git"
 LEDGER = Path.home() / ".local" / "state" / "agent-harness" / "fix-ledger.json"
 KEYS = [f"FXL-{i}" for i in range(1, 8)]
+STATE = Path.home() / ".local" / "state" / "agent-harness"
+HIDDEN = STATE / "acceptance" / "fix-lens"  # host-only; the reviewer's hidden tests (D10)
+HISTORY = STATE / "acceptance-history" / "fix-lens.json"
+HOST_KIT = Path.home() / ".local" / "share" / "agent-harness" / "kit"
 BRANCH = "claude/amazing-gauss-xk4abw"
 GIT = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
@@ -177,6 +182,41 @@ Decision: {review.get("decision")}
     return md
 
 
+def hidden_suite(key: str) -> tuple[str, bool]:
+    """Run the hidden acceptance suite on the trusted main with the deployed kit (D10).
+    Returns (markdown for FXL-<n>.md, regression?). Not enabled until the host folder exists."""
+    if not any(HIDDEN.glob("*.test.js")):
+        return "Hidden acceptance suite: not enabled (no host-only folder yet).", False
+    p = subprocess.run(
+        [
+            sys.executable, "-m", "harness.acceptance", "--repo", str(WORK / "fix-lens"),
+            "--hidden", str(HIDDEN), "--history", str(HISTORY), "--ticket", key, "--markdown",
+        ],  # fmt: skip
+        env={**os.environ, "PYTHONPATH": str(HOST_KIT / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=1800,
+    )
+    if p.returncode in (0, 4):
+        return p.stdout.strip(), p.returncode == 4
+    return f"Hidden acceptance suite FAILED to run (exit {p.returncode}): {p.stderr.strip()[-400:]}", True
+
+
+def hold_next(key: str, nxt: str | None) -> str:
+    """After a regression: an unassigned hold card that the next ticket's triage waits on."""
+    body = WORK / f"hold-acceptance-{key}.md"
+    body.write_text(f"Hold: hidden acceptance regression after {key}.\nComplete this card to go on.\n")
+    kb = ["docker", "exec", "-u", "hermes", "hermes", "hermes", "kanban"]
+    out = sh([*kb, "create", f"HOLD: acceptance regression after {key}", "--body-file", str(body),
+              "--idempotency-key", f"hold:acc:{key}", "--json"])  # fmt: skip
+    hold = json.loads(out)["id"]
+    tri = next((c["id"] for c in board() if nxt and c["title"] == f"{nxt} · triage"), None)
+    if tri:
+        sh([*kb, "link", hold, tri])
+    return f"hold card {hold}" + (f" linked to {nxt} triage {tri}" if tri else " (no next ticket)")
+
+
 def run_summary(key: str) -> str:
     """What the run files say, for a block: fix pass, both reviews, gates, costs."""
     run = WORK / "runs" / key
@@ -311,6 +351,16 @@ def main() -> int:
             print(f"{key} blocked; stopping")
             return 3
         evidence(key, cards, t0)
+        acc, regressed = hidden_suite(key)
+        with (OUT / f"{key}.md").open("a") as fh:
+            fh.write(f"\n## Hidden acceptance suite\n{acc}\n")
+        if regressed:
+            nxt = keys[keys.index(key) + 1] if keys.index(key) + 1 < len(keys) else None
+            with (OUT / f"{key}.md").open("a") as fh:
+                fh.write(f"\n**The queue holds:** {hold_next(key, nxt)}. Nothing was unblocked.\n")
+            publish(key, f"FIX Lens {key} landed, but the hidden suite REGRESSED; the queue holds")
+            print(f"{key} regression; stopping")
+            return 5
         scribe = next(c for c in cards if c["title"] == f"{key} · scribe")
         t0 = float(scribe["completed_at"] or time.time())
         publish(key, f"FIX Lens {key} completed on the trusted main: patch and evidence")
