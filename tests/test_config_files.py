@@ -65,3 +65,9 @@ def test_trusted_dependency_folders_do_not_live_under_the_worker_writable_work_f
     assert paths, "the JS overlay must name its dependency folder"
     for p in paths:
         assert "/work/" not in p and p.startswith("/srv/lab/agent-harness/deps/"), p
+
+
+def test_fix_lens_review_card_budget_leaves_room_for_the_proofs():
+    cfg = tomllib.loads((KIT / "eval/fix-lens/harness.fixlens.toml").read_text())
+    assert cfg["review"]["max_usd_per_card"] == 5.0
+    assert "spec_budget_usd" not in cfg["review"]  # the spec budget keeps its default

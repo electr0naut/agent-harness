@@ -24,6 +24,9 @@ no_tests_exit_codes = []
 deps_dir = "/srv/lab/agent-harness/deps/fix-lens/node_modules"
 
 [review]
+# FXL-1B: spec pass + four refutations + a proof reached $2.38 and the next proof did not fit under the
+# $3 default. The per-call limits and the spec budget stay as they are.
+max_usd_per_card = 5.0
 # Generated and vendored files are not shown to the finder; the prompt lists them with their sizes.
 diff_exclude = ["src/dictionary/*.json", "src/dictionary/LICENSE", "vendor/**"]
 # D10: a second Claude pass reads the diff against the full ticket text (recorded by the loader) and
