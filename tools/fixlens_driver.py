@@ -90,6 +90,8 @@ def attempt_ledger(key: str, base: str) -> list[dict]:
     for e in jload(LEDGER) or []:
         if e["key"] != key:
             continue
+        if e.get("approved_test_edit"):
+            continue  # D13: a person's approval, not a fix pass
         if e.get("reset"):
             if e.get("base") == base:
                 out = []
