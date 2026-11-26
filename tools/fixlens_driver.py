@@ -96,13 +96,22 @@ def evidence(key: str, cards: list[dict], t0: float) -> str:
     (OUT / f"{key}.patch").write_text(patch)
     log = sh([*GIT, "-C", str(TRUSTED), "log", "--format=%h %s", f"{base}..main"]).strip()
     gates, review = jload(run / "gates.json") or {}, jload(run / "review.json") or {}
-    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key]
+    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key and e.get("base", base) == base]
     mut = gates.get("mutation", {})
     models = "\n".join(
         f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {r[7]:.4f} |"
         for r in usage(t0, t1)
     )
-    claude = review.get("cost_usd", 0) + (jload(run / "review-1.json") or {}).get("cost_usd", 0)
+    reviews = sorted(run.glob("review-*.json"))
+    claude = review.get("cost_usd", 0) + sum((jload(p) or {}).get("cost_usd", 0) for p in reviews)
+    earlier = ""
+    for p in reviews:  # reviews that triggered a fix pass: what they found and proved
+        r = jload(p) or {}
+        earlier += f"\n### {p.name} (cost ${r.get('cost_usd')}, decision {r.get('decision')})\n"
+        for f in r.get("findings", []):
+            earlier += f"- {f['id']} [{f['severity']}, conf {f['confidence']}] {f['file']}:{f['line']} {f['claim'][:200]}\n"
+        for q in r.get("proofs", []):
+            earlier += f"- proof {q['finding_id']}: proven={q.get('proven')} ({q.get('note')}) test `{q.get('test_id')}`\n"
     finds = (
         "\n".join(
             f"- {f['id']} [{f['severity']}, conf {f['confidence']}] {f['file']}:{f['line']} {f['claim'][:160]}"
@@ -150,6 +159,8 @@ Claude (refuter and prover) on the review(s): **${claude:.4f}**.
 - Survivors (up to 12):
 {surv}
 
+## Reviews that led to a fix pass{earlier or " (none)"}
+
 ## Findings and proofs (final review)
 Findings:
 {finds}
@@ -169,7 +180,11 @@ Decision: {review.get("decision")}
 def run_summary(key: str) -> str:
     """What the run files say, for a block: fix pass, both reviews, gates, costs."""
     run = WORK / "runs" / key
-    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key]
+    try:
+        base = (run / "base.txt").read_text().strip()
+    except OSError:
+        base = ""
+    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key and e.get("base", base) == base]
     out = ["## Run summary"]
     out.append(
         "Fix pass: "
@@ -240,7 +255,6 @@ def blocked_note(key: str, cards: list[dict]) -> str:
 
 
 def publish(key: str, headline: str) -> None:
-    sh(["git", "pull", "-q", "--rebase", "origin", BRANCH], cwd=PD, check=False)
     sh(["git", "add", f"docs/agent-harness/fix-lens/runs/{key}.md"], cwd=PD)
     patch = OUT / f"{key}.patch"
     if patch.exists():
@@ -255,7 +269,20 @@ def publish(key: str, headline: str) -> None:
         ],
         cwd=PD,
     )
-    sh(["git", "push", "-q", "origin", f"HEAD:{BRANCH}"], cwd=PD)
+    for attempt in range(
+        5
+    ):  # the reviewer pushes to the same branch: pull, then push, again if needed
+        sh(["git", "pull", "-q", "--rebase", "origin", BRANCH], cwd=PD, check=False)
+        if (
+            subprocess.run(
+                ["git", "push", "-q", "origin", f"HEAD:{BRANCH}"], cwd=PD, capture_output=True
+            ).returncode
+            == 0
+        ):
+            break
+        time.sleep(3 + attempt * 3)
+    else:
+        raise RuntimeError("could not push the evidence after 5 tries")
     sha = sh(["git", "rev-parse", "--short", "HEAD"], cwd=PD).strip()
     sh(
         [
