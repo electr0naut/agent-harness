@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import (
     HarnessError,
+    decisions,
     fixloop,
     hostkit,
     keys,
@@ -1072,6 +1073,24 @@ def make_claude(cfg: dict) -> Claude:
     return call
 
 
+def apply_decisions(cfg: dict) -> None:
+    """D15: apply the reviewer's decision files. Never lets a problem here stop the pass."""
+
+    def clear_attempt(cid: str) -> None:
+        seen = attempts(KIT)
+        if seen.pop(cid, None) is not None:
+            save_attempts(KIT, seen)
+
+    try:
+        s = decisions.settings(cfg)
+        if s is None:
+            return
+        applier = decisions.Applier(hermes_kanban, KIT, s, clear_attempt)
+        decisions.run_pass(applier, decisions.gh_poster(s))
+    except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"decisions skipped: {exc}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     """One pass. Its outcome is recorded for the stall alert (a skipped pass records nothing)."""
     code, why = _pass(argv)
@@ -1110,6 +1129,7 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
                 print(line)
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             print(f"queue relink skipped: {exc}", file=sys.stderr)
+        apply_decisions(cfg)  # D15: before the review, so a decision acts on this same pass
         from .gatekeeper import main_pass  # late import: gatekeeper builds on this module
 
         out = main_pass(

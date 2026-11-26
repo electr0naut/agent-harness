@@ -181,3 +181,15 @@ overlay = "eval/fixture-js/harness.js.toml"
 
 [repos.fix-lens]
 overlay = "eval/fix-lens/harness.fixlens.toml"
+
+# D15: the reviewer's decisions, as JSON files on the review branch. The host runner fetches the
+# branch into a host-only bare repository and applies each file once, in id order. Read only from
+# this host-only config. Whoever can push to that branch can write a decision (D15 report).
+[decisions]
+enabled = true
+remote = "https://github.com/electr0naut/product-design.git"
+branch = "claude/amazing-gauss-xk4abw"
+dir = "docs/agent-harness/decisions"
+work_repo = "fix-lens"
+pr = 47
+pr_repo = "electr0naut/product-design"

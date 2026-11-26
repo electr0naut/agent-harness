@@ -1,0 +1,315 @@
+"""D15: the host runner applies the reviewer's decisions, written as typed JSON files.
+
+One file per decision, `<dir>/D-<yyyymmdd>-<n>.json`, on one branch of the review repository. Each
+pass fetches that branch into a **host-only bare** repository (nothing is checked out), reads the
+files with `git show`, and applies each new one **once, in id order**. What was applied or rejected
+is kept in host-only state. The actions use the functions that already existed for a person (the
+D11 reset, the D13 approval, the runner's attempt file, `kanban`), so nothing here widens what is
+allowed; only the delivery changes. A decision never stops the runner.
+
+Trust: whoever can push to that branch can write a decision. See the D15 report.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import HarnessError, fixloop, keys, trusted
+from .gates import GIT_SAFE
+from .loader import create_card
+
+Kanban = Callable[[list[str]], str]
+Poster = Callable[[str], None]
+
+ID_RE = re.compile(r"D-(\d{8})-([1-9]\d{0,3})")
+CARD_RE = re.compile(r"t_[0-9a-f]{4,32}")
+MAX_BYTES = 64_000
+REF = "refs/heads/decisions"
+# action -> the fields it needs beyond id, action, key and reason (and no others are accepted)
+ACTIONS: dict[str, tuple[str, ...]] = {
+    "unblock_once": ("card",),
+    "approve_test_edit": ("head", "files"),
+    "reset_attempt": (),
+    "hold": (),
+    "release": (),
+}
+
+
+@dataclass
+class Settings:
+    remote: str
+    branch: str
+    folder: str
+    work_repo: str  # whose trusted `main` is the base of an approval or a reset
+    pr: int
+    pr_repo: str
+
+
+def settings(cfg: dict) -> Settings | None:
+    """From the host-only config; None when the table is absent or switched off."""
+    d = cfg.get("decisions", {})
+    if not d.get("enabled", False):
+        return None
+    try:
+        return Settings(
+            remote=str(d["remote"]),
+            branch=str(d["branch"]),
+            folder=str(d["dir"]).strip("/"),
+            work_repo=str(d["work_repo"]),
+            pr=int(d["pr"]),
+            pr_repo=str(d["pr_repo"]),
+        )
+    except (KeyError, ValueError) as exc:
+        raise HarnessError(f"[decisions] config is incomplete: {exc!r}") from exc
+
+
+def state_path(root: Path | None = None) -> Path:
+    return (root or trusted.TRUSTED_ROOT).parent / "decisions-state.json"
+
+
+def read_state(root: Path | None = None) -> dict:
+    """Only a missing file is an empty state. A corrupt one raises: else everything would replay."""
+    path = state_path(root)
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise HarnessError(f"decision state {path} is unreadable or corrupt: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HarnessError(f"decision state {path} is corrupt: not an object")
+    return data
+
+
+def write_state(state: dict, root: Path | None = None) -> None:
+    path = state_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".decisions-")
+    with os.fdopen(fd, "w") as fh:
+        json.dump(state, fh, indent=1)
+    os.replace(tmp, path)
+
+
+def _git(repo: Path, *args: str) -> str:
+    cmd = ["git", "-C", str(repo), *GIT_SAFE, "-c", "protocol.ext.allow=never", *args]
+    p = subprocess.run(cmd, capture_output=True, check=False, timeout=60)
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip()
+        raise HarnessError(f"git {args[0]} failed: {err[-300:]}")
+    return p.stdout.decode("utf-8", "replace")
+
+
+def fetch(s: Settings, root: Path | None = None) -> Path:
+    """The decision branch, fetched into a host-only bare repository."""
+    bare = (root or trusted.TRUSTED_ROOT).parent / "decisions.git"
+    if not bare.exists():
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", *GIT_SAFE, "init", "-q", "--bare", str(bare)], check=True, capture_output=True
+        )
+    _git(bare, "fetch", "-q", "--no-tags", s.remote, f"+refs/heads/{s.branch}:{REF}")
+    return bare
+
+
+def list_files(bare: Path, s: Settings) -> list[tuple[str, str, int]]:
+    """(id, path, size) of every `<id>.json` in the folder, in id order. Other names are ignored."""
+    out = []
+    for entry in _git(bare, "ls-tree", "-l", "-z", REF, f"{s.folder}/").split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, kind, _sha, size = meta.split()
+        name = path.rsplit("/", 1)[-1]
+        stem = name.removesuffix(".json")
+        if kind == "blob" and mode == "100644" and name.endswith(".json") and ID_RE.fullmatch(stem):
+            out.append((stem, path, int(size)))
+
+    def order(item):
+        m = ID_RE.fullmatch(item[0])
+        return m.group(1), int(m.group(2))
+
+    return sorted(out, key=order)
+
+
+def parse(text: str, decision_id: str) -> dict:
+    """A validated decision. Anything unexpected is refused; nothing is guessed."""
+    try:
+        d = json.loads(text)
+    except ValueError as exc:
+        raise HarnessError(f"not valid JSON: {exc}") from exc
+    if not isinstance(d, dict):
+        raise HarnessError("not a JSON object")
+    action = d.get("action")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise HarnessError(f"unknown action {str(action)[:40]!r}")
+    need = ("id", "action", "key", "reason", *ACTIONS[action])
+    missing = [f for f in need if not d.get(f)]
+    if missing:
+        raise HarnessError(f"missing field(s): {', '.join(missing)}")
+    extra = sorted(set(d) - set(need))
+    if extra:
+        raise HarnessError(f"unexpected field(s) for {action}: {', '.join(extra)[:80]}")
+    for f in need:
+        if f != "files" and not (isinstance(d[f], str) and d[f].strip()):
+            raise HarnessError(f"{f} must be a non-empty string")
+    if d["id"] != decision_id:
+        raise HarnessError(f"id {d['id'][:40]!r} does not match the file name")
+    keys.check_key(d["key"])
+    if "card" in d and not CARD_RE.fullmatch(d["card"]):
+        raise HarnessError("card is not a card id")
+    if "head" in d and not re.fullmatch(r"[0-9a-f]{40}", d["head"]):
+        raise HarnessError("head must be a 40-character commit sha")
+    if "files" in d and not (
+        isinstance(d["files"], list) and all(isinstance(x, str) and x for x in d["files"])
+    ):
+        raise HarnessError("files must be a list of paths")
+    return d
+
+
+def _cards(kanban: Kanban) -> list[dict]:
+    return [c for c in json.loads(kanban(["list", "--json"])) if c.get("status") != "archived"]
+
+
+def _one(cards: list[dict], title: str) -> dict | None:
+    mine = [c for c in cards if c.get("title") == title]
+    if len(mine) > 1:
+        raise HarnessError(f"more than one card is titled {title!r}")
+    return mine[0] if mine else None
+
+
+def hold_title(key: str) -> str:
+    # not "<KEY> · ...": it must never be mistaken for one of the ticket's stage cards
+    return f"hold before {key}"
+
+
+class Applier:
+    def __init__(
+        self,
+        kanban: Kanban,
+        kit: Path,
+        s: Settings,
+        clear_attempt: Callable[[str], None],
+        root: Path | None = None,
+    ):
+        self.kanban, self.kit, self.s, self.root = kanban, kit, s, root
+        self.clear_attempt = clear_attempt
+
+    def _base(self) -> str:
+        return trusted.trusted_main(trusted.trusted_repo(Path(self.s.work_repo), self.root))
+
+    def apply(self, d: dict) -> str:
+        return getattr(self, "_" + d["action"])(d)
+
+    def _unblock_once(self, d: dict) -> str:
+        card = next((c for c in _cards(self.kanban) if c.get("id") == d["card"]), None)
+        if card is None:
+            raise HarnessError(f"card {d['card']} is not on the board")
+        if not str(card.get("title", "")).startswith(f"{d['key']} · "):
+            raise HarnessError(f"card {d['card']} is not a {d['key']} stage card")
+        if card.get("status") != "blocked":
+            raise HarnessError(f"card {d['card']} is {card.get('status')}, not blocked")
+        self.clear_attempt(d["card"])
+        self.kanban(["unblock", d["card"]])
+        return f"unblocked {d['card']} ({card['title']})"
+
+    def _approve_test_edit(self, d: dict) -> str:
+        e = fixloop.record_test_edit_approval(
+            d["key"], self._base(), d["head"], d["files"], d["reason"], root=self.root
+        )
+        return f"approved {', '.join(e['files'])} at {e['head'][:12]} for {d['key']}"
+
+    def _reset_attempt(self, d: dict) -> str:
+        e = fixloop.record_reset(d["key"], self._base(), d["reason"], root=self.root)
+        return f"reset {d['key']} on base {e['base'][:12]}"
+
+    def _hold(self, d: dict) -> str:
+        cards = _cards(self.kanban)
+        triage = _one(cards, f"{d['key']} · triage")
+        if triage is None:
+            raise HarnessError(f"{d['key']} has no triage card")
+        if triage["status"] != "todo":
+            raise HarnessError(f"{d['key']} triage is {triage['status']}: only a waiting one")
+        old = _one(cards, hold_title(d["key"]))
+        if old is not None and old["status"] != "done":
+            raise HarnessError(f"{d['key']} already has a hold ({old['id']})")
+        folder = self.kit / "work" / "cards" / d["key"]
+        folder.mkdir(parents=True, exist_ok=True)
+        body = folder / "hold.md"
+        body.write_text(f"Hold before {d['key']} ({d['id']}). Nobody works this card.\n")
+        hid = create_card(self.kanban, hold_title(d["key"]), body, f"{d['key']}:hold:{d['id']}")
+        self.kanban(["link", hid, triage["id"]])
+        return f"hold {hid} placed before {d['key']} triage"
+
+    def _release(self, d: dict) -> str:
+        card = _one(_cards(self.kanban), hold_title(d["key"]))
+        if card is None:
+            raise HarnessError(f"{d['key']} has no hold card")
+        if card["status"] == "done":
+            raise HarnessError(f"the hold {card['id']} before {d['key']} is already released")
+        self.kanban(["complete", card["id"], "--summary", f"released by {d['id']}"])
+        return f"released hold {card['id']} before {d['key']}"
+
+
+def _safe(text: str) -> str:
+    """One line, with nothing that would notify a GitHub user."""
+    return re.sub(r"\s+", " ", text).replace("@", "(at)").replace("`", "'")[:400]
+
+
+def run_pass(
+    applier: Applier, post: Poster, log: Callable[[str], None] = print
+) -> list[tuple[str, str]]:
+    """Fetch, then apply every decision not yet recorded. Returns [(id, line)]."""
+    s, root = applier.s, applier.root
+    state = read_state(root)  # corrupt: raises, nothing is applied
+    bare = fetch(s, root)
+    done: list[tuple[str, str]] = []
+    for did, path, size in list_files(bare, s):
+        if did in state:
+            continue
+        try:
+            if size > MAX_BYTES:
+                raise HarnessError(f"file is larger than {MAX_BYTES} bytes")
+            decision = parse(_git(bare, "show", f"{REF}:{path}"), did)
+        except HarnessError as exc:
+            status, text = "rejected", str(exc)
+        else:
+            # recorded before acting: a crash may lose a decision, but never applies it twice
+            state[did] = {"status": "applying", "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+            write_state(state, root)
+            try:
+                status, text = "applied", applier.apply(decision)
+            except (HarnessError, OSError, ValueError, KeyError) as exc:
+                status, text = "rejected", str(exc)
+        state[did] = {"status": status, "result": text, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        write_state(state, root)
+        line = f"{status} {did}: {_safe(text)}"
+        log(f"decision {line}")
+        done.append((did, line))
+        try:
+            post(line)
+        except (HarnessError, OSError, subprocess.SubprocessError) as exc:
+            log(f"decision {did}: could not post the PR comment: {exc}")
+    return done
+
+
+def gh_poster(s: Settings) -> Poster:
+    def post(line: str) -> None:
+        p = subprocess.run(
+            ["gh", "pr", "comment", str(s.pr), "--repo", s.pr_repo, "--body", line],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if p.returncode != 0:
+            raise HarnessError(f"gh failed ({p.returncode}): {p.stderr.strip()[-200:]}")
+
+    return post
