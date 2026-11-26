@@ -84,6 +84,20 @@ def usage(t0: float, t1: float) -> list[tuple]:
     return json.loads(sh(["docker", "exec", "hermes", "python3", "-I", "-c", code]))
 
 
+def attempt_ledger(key: str, base: str) -> list[dict]:
+    """The fix passes of this attempt: after the latest reset (D11) of this key and base."""
+    out: list[dict] = []
+    for e in jload(LEDGER) or []:
+        if e["key"] != key:
+            continue
+        if e.get("reset"):
+            if e.get("base") == base:
+                out = []
+        elif e.get("base", base) == base:
+            out.append(e)
+    return out
+
+
 def jload(p: Path):
     try:
         return json.loads(p.read_text())
@@ -101,7 +115,7 @@ def evidence(key: str, cards: list[dict], t0: float) -> str:
     (OUT / f"{key}.patch").write_text(patch)
     log = sh([*GIT, "-C", str(TRUSTED), "log", "--format=%h %s", f"{base}..main"]).strip()
     gates, review = jload(run / "gates.json") or {}, jload(run / "review.json") or {}
-    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key and e.get("base", base) == base]
+    ledger = attempt_ledger(key, base)
     mut = gates.get("mutation", {})
     models = "\n".join(
         f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {r[7]:.4f} |"
@@ -224,7 +238,7 @@ def run_summary(key: str) -> str:
         base = (run / "base.txt").read_text().strip()
     except OSError:
         base = ""
-    ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key and e.get("base", base) == base]
+    ledger = attempt_ledger(key, base)
     out = ["## Run summary"]
     out.append(
         "Fix pass: "
