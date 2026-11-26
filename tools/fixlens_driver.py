@@ -78,7 +78,8 @@ def usage(t0: float, t1: float) -> list[tuple]:
         ' q="select model,billing_provider,count(*),sum(api_call_count),sum(input_tokens),'
         "sum(output_tokens),sum(coalesce(actual_cost_usd,estimated_cost_usd,0)) from sessions "
         'where started_at>=? and started_at<? group by model,billing_provider"\n'
-        f" rows+=[[db.split('/')[-2],*r] for r in c.execute(q,({t0},{t1}))]\n"
+        f" if not db.split('/')[-2].startswith('bake-'):\n"
+        f"  rows+=[[db.split('/')[-2],*r] for r in c.execute(q,({t0},{t1}))]\n"
         "print(json.dumps(rows))"
     )
     return json.loads(sh(["docker", "exec", "hermes", "python3", "-I", "-c", code]))
