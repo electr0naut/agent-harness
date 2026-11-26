@@ -99,7 +99,7 @@ def evidence(key: str, cards: list[dict], t0: float) -> str:
     ledger = [e for e in (jload(LEDGER) or []) if e["key"] == key]
     mut = gates.get("mutation", {})
     models = "\n".join(
-        f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | {r[5]} | {r[6]:.4f} |"
+        f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {r[7]:.4f} |"
         for r in usage(t0, t1)
     )
     claude = review.get("cost_usd", 0) + (jload(run / "review-1.json") or {}).get("cost_usd", 0)
@@ -271,8 +271,9 @@ def publish(key: str, headline: str) -> None:
 
 
 def main() -> int:
-    t0 = float((WORK / "fixlens.start").read_text())
-    for key in KEYS:
+    keys = sys.argv[1].split(",") if len(sys.argv) > 1 else KEYS
+    t0 = float((WORK / (sys.argv[2] if len(sys.argv) > 2 else "fixlens.start")).read_text())
+    for key in keys:
         st, cards = wait(key)
         if st == "blocked":
             blocked_note(key, cards)
