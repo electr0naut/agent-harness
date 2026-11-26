@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import HarnessError
+from . import HarnessError, keys
 from .loader import create_card, write_rule
 from .trusted import TRUSTED_ROOT
 
@@ -197,15 +197,51 @@ def fix_pass_test_violations(
 
 def passes_used(key: str, root: Path | None = None) -> int:
     """Every pass ever recorded for `key`: used to number the cards, never to decide a budget."""
-    return sum(1 for e in read_ledger(root) if e["key"] == key)
+    return sum(1 for e in read_ledger(root) if e["key"] == key and not is_reset(e))
+
+
+def is_reset(entry: dict) -> bool:
+    return entry.get("reset") is True
 
 
 def attempt_entries(key: str, base: str | None, root: Path | None = None) -> list[dict]:
-    """The ledger entries of one attempt: same key and the same base. An entry written before
-    `base` was recorded matches every base, which fails safe (it can only use up budget)."""
-    return [
-        e for e in read_ledger(root) if e["key"] == key and ("base" not in e or e["base"] == base)
-    ]
+    """The pass entries of one attempt: same key and the same base, after the latest reset of that
+    key and base. An entry written before `base` was recorded matches every base, which fails safe
+    (it can only use up budget); a reset with the same base clears it too."""
+    out: list[dict] = []
+    for e in read_ledger(root):
+        if e["key"] != key:
+            continue
+        if is_reset(e):
+            if e.get("base") == base:
+                out = []
+        elif "base" not in e or e["base"] == base:
+            out.append(e)
+    return out
+
+
+def record_reset(
+    key: str, base: str, reason: str, root: Path | None = None, now: str | None = None
+) -> dict:
+    """Append a `reset` entry: passes of (key, base) written before it stop counting (D11).
+
+    The operator runs this after a review file approves it. It is visible in the ledger; nothing is
+    deleted. A missing reason, key or base is refused.
+    """
+    keys.check_key(key)
+    if not reason or not reason.strip():
+        raise HarnessError("a reset needs a reason (--reason)")
+    if not re.fullmatch(r"[0-9a-f]{40}", base or ""):
+        raise HarnessError(f"a reset needs the base as a 40-character commit sha, got {base!r}")
+    entry = {
+        "key": key,
+        "reset": True,
+        "base": base,
+        "reason": reason.strip(),
+        "at": now or time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    write_ledger([*read_ledger(root), entry], root)
+    return entry
 
 
 def kind_used(key: str, base: str | None, trigger: str, root: Path | None = None) -> int:

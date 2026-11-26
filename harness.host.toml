@@ -156,6 +156,8 @@ max_fix_loops = 3
 # Host reviewer runner only (harness.reviewer). Credentials stay on the host.
 [gates]
 require_trusted_main = true
+# Largest `collect` output the gates will parse (bytes). Over it is an error, never a partial list.
+max_collect_bytes = 5000000
 # The gates run inside the container as `hermes`, started by the host runner (gatekeeper.host).
 gates_cmd = "docker exec --user hermes hermes /srv/lab/agent-harness/.venv-container/bin/python -m harness.gates --config /srv/lab/agent-harness/harness.toml --repo {repo} --base {base} --head {head} --branch {branch} --overlay {overlay} --implement {implement} --acs {acs} --report {report}"
 cmd_timeout_s = 600

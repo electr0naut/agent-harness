@@ -9,15 +9,20 @@ the report or block it.
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
 from . import HarnessError, fixloop, repos, trusted
 from .gates import run_cmd
-from .reviewer import KIT, RunFileError, Runner, attempts, read_run_files, save_attempts
-
-_STAGE_RE = re.compile(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ")
+from .reviewer import (
+    KIT,
+    RunFileError,
+    Runner,
+    attempts,
+    pick_card,
+    read_run_files,
+    save_attempts,
+)
 
 
 def gates_command(
@@ -47,13 +52,10 @@ def run_gatekeeper_once(runner: Runner) -> str:
     cards = json.loads(
         runner.kanban(["list", "--assignee", "gatekeeper", "--status", "ready", "--json"])
     )
-    if not cards:
-        return "idle"
-    card = cards[0]
-    m = _STAGE_RE.match(card["title"])
-    if not m:
-        raise HarnessError(f"cannot read the ticket key from card title {card['title']!r}")
-    key, cid = m.group(1), card["id"]
+    card, key, bad = pick_card(runner, cards, "gatekeeper runner")
+    if card is None:
+        return "; ".join(bad) or "idle"
+    cid = card["id"]
     seen = attempts(runner.kit)
     if seen.get(cid, 0) >= 1:
         runner.kanban(

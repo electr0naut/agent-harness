@@ -149,6 +149,8 @@ max_fix_loops = 3
 
 [gates]
 require_trusted_main = true
+# Largest `collect` output the gates will parse (bytes). Over it is an error, never a partial list.
+max_collect_bytes = 5000000
 
 # Per-repository overlays (see src/harness/repos.py): a repo listed here is accepted in a run's
 # repo.txt, and its overlay is laid over this file for that repo's runs.

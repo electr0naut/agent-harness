@@ -100,6 +100,33 @@ def run_cmd(
     return proc.returncode, (proc.stdout + proc.stderr)[-4000:]
 
 
+DEFAULT_MAX_COLLECT_BYTES = 5_000_000
+
+
+def run_collect(
+    command: str, cwd: Path, timeout_s: int, max_bytes: int = DEFAULT_MAX_COLLECT_BYTES
+) -> tuple[int, str]:
+    """Like run_cmd, but the whole output is kept: the test ids are parsed from it, and a clipped
+    list looks like a short one (D11). Output over `max_bytes` is a harness error, never a cut."""
+    try:
+        proc = subprocess.run(
+            shlex.split(command), cwd=cwd, capture_output=True, text=True, timeout=timeout_s,
+            check=False,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout_s}s: {command}"
+    except FileNotFoundError as exc:
+        raise HarnessError(f"command not found for {command!r} in {cwd}: {exc}") from exc
+    out = proc.stdout + proc.stderr
+    size = len(out.encode("utf-8", "replace"))
+    if size > max_bytes:
+        raise HarnessError(
+            f"collect output is {size} bytes, over [gates] max_collect_bytes={max_bytes}: "
+            f"refusing to parse a partial test list ({command!r} in {cwd})"
+        )
+    return proc.returncode, out
+
+
 def changed_files(repo: Path, base: str, head: str) -> list[tuple[str, str]]:
     """(status letter, path-in-head) pairs from `git diff --name-status`."""
     rows: list[tuple[str, str]] = []
@@ -142,9 +169,10 @@ PYTEST_NO_TESTS = (5,)  # pytest's exit code for "no tests collected": a legitim
 def collect_ids(
     cmd: str, regex: str, cwd: Path, timeout_s: int, label: str,
     no_tests_codes: tuple[int, ...] = PYTEST_NO_TESTS,
+    max_bytes: int = DEFAULT_MAX_COLLECT_BYTES,
 ) -> list[str]:  # fmt: skip
     """Test ids from the collect command. A collection failure is an error, not "no tests"."""
-    code, out = run_cmd(cmd, cwd, timeout_s)
+    code, out = run_collect(cmd, cwd, timeout_s, max_bytes)
     if code != 0 and code not in no_tests_codes:
         tail = "\n".join(out.strip().splitlines()[-8:])
         raise HarnessError(
@@ -251,14 +279,15 @@ def run_gates(
     deps = deps_dir(cfg)
     sep = commands.get("id_sep", "::")
     no_tests = tuple(commands.get("no_tests_exit_codes", PYTEST_NO_TESTS))
+    max_collect = int(cfg.get("gates", {}).get("max_collect_bytes", DEFAULT_MAX_COLLECT_BYTES))
     with worktree(repo, base, deps=deps) as base_wt, worktree(repo, head, deps=deps) as head_wt:
         base_ids = collect_ids(
             commands["collect"], commands["collect_regex"], base_wt, timeout_s,
-            f"base {base[:10]}", no_tests,
+            f"base {base[:10]}", no_tests, max_collect,
         )  # fmt: skip
         head_ids = collect_ids(
             commands["collect"], commands["collect_regex"], head_wt, timeout_s,
-            f"head {head[:10]}", no_tests,
+            f"head {head[:10]}", no_tests, max_collect,
         )  # fmt: skip
         base_set, head_set = set(base_ids), set(head_ids)
         new_ids = [i for i in head_ids if i not in base_set]

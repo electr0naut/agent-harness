@@ -9,16 +9,15 @@ write. Everything fails closed.
 
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
 
-from . import HarnessError
+from . import HarnessError, keys
 from .gates import GIT_SAFE
 
 TRUSTED_ROOT = Path.home() / ".local" / "state" / "agent-harness" / "trusted"
 COPY_NAME = "trusted-main.txt"  # a hint for the gates (the container can write it)
-_BRANCH = re.compile(r"(harness|variant)/[A-Z0-9-]+")
+_BRANCH = keys.BRANCH_RE
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:

@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError, queue, repos, risk, specs, trusted
+from . import HarnessError, keys, queue, repos, risk, specs, trusted
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
@@ -43,6 +43,9 @@ def parse_ticket(path: Path) -> Ticket:
         raise HarnessError(f"{path}: missing +++ front matter")
     try:
         meta = tomllib.loads(m.group(1))
+        keys.check_key(meta["key"])
+        for dep in meta.get("blocked_by", []):
+            keys.check_key(dep, "blocked_by key")
         return Ticket(
             key=meta["key"],
             title=meta["title"],

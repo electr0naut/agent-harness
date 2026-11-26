@@ -24,7 +24,18 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, fixloop, hostkit, queue, repos, risk, specs, trusted
+from . import (
+    HarnessError,
+    fixloop,
+    hostkit,
+    keys,
+    queue,
+    repos,
+    risk,
+    runner_status,
+    specs,
+    trusted,
+)
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")  # the work folder lives here; the CODE does not have to
@@ -279,8 +290,24 @@ def validate(value, schema: dict, path: str = "$") -> None:
             validate(item, schema.get("items", {}), f"{path}[{i}]")
 
 
-_BRANCH = re.compile(r"(harness|variant)/[A-Z0-9-]+")
+_BRANCH = keys.BRANCH_RE
 _SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def pick_card(runner, cards: list[dict], who: str) -> tuple[dict | None, str, list[str]]:
+    """(first card whose title names a readable ticket key, that key, ids of cards blocked here).
+
+    A card the runner can't read blocks that card (`needs_input`, with the reason) and the pass
+    goes on to the next one: a single bad card must never stop the runner (D11).
+    """
+    blocked: list[str] = []
+    for card in cards:
+        try:
+            return card, keys.key_from_title(card["title"]), blocked
+        except HarnessError as exc:
+            runner.kanban(["block", card["id"], "--kind", "needs_input", f"{who}: {exc}"])
+            blocked.append(f"blocked {card['id']}")
+    return None, "", blocked
 
 
 def read_run_files(
@@ -870,13 +897,10 @@ class Runner:
         cards = json.loads(
             self.kanban(["list", "--assignee", "reviewer", "--status", "ready", "--json"])
         )
-        if not cards:
-            return "idle"
-        card = cards[0]
-        m = re.match(r"([A-Z][A-Z0-9]*-[A-Z0-9]+) ", card["title"])
-        if not m:
-            raise HarnessError(f"cannot read the ticket key from card title {card['title']!r}")
-        key, cid = m.group(1), card["id"]
+        card, key, bad = pick_card(self, cards, "reviewer runner")
+        if card is None:
+            return "; ".join(bad) or "idle"
+        cid = card["id"]
         seen = attempts(self.kit)
         if (
             seen.get(cid, 0) >= 1
@@ -1049,6 +1073,17 @@ def make_claude(cfg: dict) -> Claude:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """One pass. Its outcome is recorded for the stall alert (a skipped pass records nothing)."""
+    code, why = _pass(argv)
+    if why != "skipped":
+        try:
+            runner_status.record(KIT / "work", code == 0, why)
+        except OSError as exc:  # a report only: never let it change the pass's result
+            print(f"could not write runner-status.json: {exc}", file=sys.stderr)
+    return code
+
+
+def _pass(argv: list[str] | None) -> tuple[int, str]:
     ap = argparse.ArgumentParser(prog="harness.reviewer")
     ap.add_argument("--config", default=str(CODE_ROOT / "harness.host.toml"))
     ap.add_argument("--repo", default=str(KIT / "work" / "fixture-repo"))
@@ -1059,14 +1094,14 @@ def main(argv: list[str] | None = None) -> int:
         hostkit.guard([Path(args.config)], local)
     except HarnessError as exc:
         print(f"harness.reviewer refuses to start: {exc}", file=sys.stderr)
-        return 2
+        return 2, f"refuses to start: {exc}"
     print(f"harness.reviewer: kit {CODE_ROOT} @ {hostkit.reviewed_sha()}")
     lock = open(KIT / "work" / "reviewer.lock", "a+")  # noqa: SIM115 (held for the process lifetime)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("another reviewer pass is running")
-        return 0
+        return 0, "skipped"
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
         cfg.setdefault("host", {}).update(local.get("host", {}))
@@ -1089,9 +1124,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
-        return 2
+        return 2, f"error: {exc}"
     print(out)
-    return 0
+    return 0, ""
 
 
 if __name__ == "__main__":

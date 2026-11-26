@@ -7,10 +7,9 @@ ticket's text next to `labels.json`; the spec documents are copied to host-only 
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 
-from . import HarnessError, risk
+from . import HarnessError, keys, risk
 
 
 class SpecInputError(HarnessError):
@@ -22,7 +21,7 @@ def tickets_dir(root: Path | None = None) -> Path:
 
 
 def _key_ok(key: str) -> bool:
-    return re.fullmatch(r"[A-Z][A-Z0-9]*-[A-Za-z0-9]+", key) is not None
+    return keys.valid_key(key)
 
 
 def record_tickets(tickets, root: Path | None = None) -> None:

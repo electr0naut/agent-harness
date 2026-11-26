@@ -209,15 +209,15 @@ def test_a_spec_pass_with_a_bad_reply_blocks_transient(world, tmp_path):
 
 def test_tickets_are_recorded_outside_the_kit_and_a_bad_key_is_refused(tmp_path):
     root = tmp_path / "state" / "trusted"
-    specs.record_tickets([SimpleNamespace(key="FXL-2b", raw="text")], root)
-    assert (tmp_path / "state" / "tickets" / "FXL-2b.md").read_text() == "text"
-    assert specs.read_ticket("FXL-2b", root) == "text"
+    specs.record_tickets([SimpleNamespace(key="FXL-2B", raw="text")], root)
+    assert (tmp_path / "state" / "tickets" / "FXL-2B.md").read_text() == "text"
+    assert specs.read_ticket("FXL-2B", root) == "text"
     with pytest.raises(specs.SpecInputError):
         specs.read_ticket("../labels", root)
     with pytest.raises(HarnessError):
         specs.record_tickets([SimpleNamespace(key="../x", raw="t")], root)
-    specs.record_tickets([SimpleNamespace(key="FXL-2b", raw="newer")], root)
-    assert specs.read_ticket("FXL-2b", root) == "newer"
+    specs.record_tickets([SimpleNamespace(key="FXL-2B", raw="newer")], root)
+    assert specs.read_ticket("FXL-2B", root) == "newer"
 
 
 def test_the_fix_lens_overlay_turns_the_pass_on_with_a_host_only_design_path():
