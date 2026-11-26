@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_reviewer import (  # noqa: F401 (world is a fixture)
@@ -123,8 +124,10 @@ def test_second_gate_failure_blocks_and_there_is_never_a_third_pass(world):
     assert b.cards[gid]["status"] == "blocked" and len(b.cards) == before
     for _ in range(3):  # asking again never creates a third attempt
         assert not fixloop.request_fix(
-            gate_runner(world, b), "PRC-1", gid, "gates", {"failing": {}}, world[1]
-        )
+            gate_runner(world, b),
+            "PRC-1", gid, "gates", {"failing": {}}, world[1],
+            base=fixloop.read_ledger()[0]["base"],
+        )  # fmt: skip
     assert len(fixloop.read_ledger()) == 1 and len(b.cards) == before
 
 
@@ -524,3 +527,171 @@ def test_an_unreadable_ledger_blocks_a_passing_gate(world, monkeypatch):
     out = run_gatekeeper_once(gate_runner(world, b, code=0))
     assert out == f"blocked {b.old['gatekeeper']}"
     assert "corrupt" in [c for c in b.calls if c[0] == "block"][-1][-1]
+
+
+# ---- D7: the budget is per kind and per attempt ----
+
+
+def base_of(world):
+    return (world[2] / "base.txt").read_text().strip()
+
+
+def ledger_entry(key="PRC-1", trigger="gates", base="b" * 40, **kw):
+    return {"key": key, "retry": 1, "trigger": trigger, "base": base, "head": "f" * 40, **kw}
+
+
+def stage_cards(b, key="PRC-1"):
+    return {c["title"]: c["id"] for c in b.cards.values() if c["status"] != "archived"}
+
+
+def test_a_gate_pass_then_proven_findings_get_a_review_pass(world):
+    enable(world[3])
+    b = Board()
+    assert run_gatekeeper_once(gate_runner(world, b)).startswith("fix requested")  # gate pass
+    live = stage_cards(b)
+    rev = live["PRC-1 · reviewer (fix 1)"]
+    b.cards[rev]["status"] = "ready"  # the retry's gates passed; now its review proves a bug
+    r = review_runner(world, [FINDING], fake_claude(body=PROOF_BODY), b)
+    # the retry's review (same base) is granted the review-triggered pass
+    assert r.run_once() == f"fix requested for {rev}"
+    assert [e["trigger"] for e in fixloop.read_ledger()] == ["gates", "review"]
+    live = stage_cards(b)
+    assert "PRC-1 · implementer (fix 2)" in live and "PRC-1 · reviewer (fix 2)" in live
+    assert b.parents(b.old["scribe"]) == {
+        live["PRC-1 · reviewer (fix 2)"]
+    }  # scribe follows the newest
+    impl2 = live["PRC-1 · implementer (fix 2)"]
+    assert b.parents(impl2) == {live["PRC-1 · implementer (fix 1)"]}  # chained on the last fix
+
+
+def test_a_second_review_failure_blocks_and_so_does_a_second_gate_failure(world):
+    enable(world[3])
+    b = Board()
+    base = base_of(world)
+    fixloop.write_ledger(
+        [
+            ledger_entry(trigger="gates", base=base),
+            ledger_entry(trigger="review", base=base, retry=2),
+        ]
+    )
+    r = gate_runner(world, b)
+    assert not fixloop.request_fix(
+        r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1], base=base
+    )
+    assert not fixloop.request_fix(
+        r, "PRC-1", b.old["gatekeeper"], "review", {"proven": []}, world[1], base=base
+    )
+    assert len(fixloop.read_ledger()) == 2  # never a third pass, of either kind
+
+
+def test_there_are_never_three_passes_in_one_attempt(world):
+    enable(world[3])
+    b = Board()
+    base = base_of(world)
+    r = gate_runner(world, b)
+    assert run_gatekeeper_once(r).startswith("fix requested")
+    live = stage_cards(b)
+    rev = live["PRC-1 · reviewer (fix 1)"]
+    b.cards[rev]["status"] = "ready"
+    assert (
+        review_runner(world, [FINDING], fake_claude(body=PROOF_BODY), b)
+        .run_once()
+        .startswith("fix requested")
+    )
+    for trigger in ("gates", "review", "gates", "review"):
+        assert not fixloop.request_fix(
+            r,
+            "PRC-1",
+            stage_cards(b)["PRC-1 · reviewer (fix 2)"],
+            trigger,
+            {"failing": {}, "proven": [{"finding": {}, "proof_test": {}}]},
+            world[1],
+            base=base,
+        )
+    assert len(fixloop.read_ledger()) == 2
+
+
+def test_a_new_base_gets_a_fresh_budget_and_the_same_base_does_not(world):
+    enable(world[3])
+    b = Board()
+    base = base_of(world)
+    fixloop.write_ledger([ledger_entry(trigger="gates", base=base)])
+    r = gate_runner(world, b)
+    gid = b.old["gatekeeper"]
+    assert not fixloop.request_fix(
+        r, "PRC-1", gid, "gates", {"failing": {}}, world[1], base=base
+    )  # same base
+    assert fixloop.request_fix(
+        r, "PRC-1", gid, "gates", {"failing": {}}, world[1], base="c" * 40
+    )  # new base
+    entries = fixloop.read_ledger()
+    assert [e["base"] for e in entries] == [base, "c" * 40] and entries[1]["retry"] == 2
+    # card numbers keep counting across attempts: a rerun never reuses an old idempotency key
+    assert "PRC-1 · implementer (fix 2)" in stage_cards(b)
+
+
+def test_a_legacy_entry_without_a_base_counts_against_every_base(world):
+    enable(world[3])
+    b = Board()
+    legacy = {"key": "PRC-1", "retry": 1, "trigger": "gates", "head": "f" * 40}  # written before D7
+    fixloop.write_ledger([legacy])
+    r = gate_runner(world, b)
+    gid = b.old["gatekeeper"]
+    for base in (base_of(world), "d" * 40, ""):
+        assert not fixloop.request_fix(
+            r, "PRC-1", gid, "gates", {"failing": {}}, world[1], base=base
+        )
+    assert (
+        fixloop.kind_used("PRC-1", "anything", "gates") == 1
+    )  # fails safe: it can only cost budget
+    assert fixloop.kind_used("PRC-1", "anything", "review") == 0  # and only for its own kind
+
+
+def test_stored_proofs_and_the_test_rule_use_this_attempts_entries_only(world):
+    base = base_of(world)
+    fixloop.write_ledger([
+        ledger_entry(trigger="review", base="e" * 40, head="1" * 40),
+        ledger_entry(trigger="gates", base=base, head="2" * 40, retry=2),
+        ledger_entry(trigger="review", base=base, head="3" * 40, retry=3),
+    ])  # fmt: skip
+    mine = fixloop.attempt_entries("PRC-1", base)
+    assert [e["head"] for e in mine] == ["2" * 40, "3" * 40]  # the old attempt's entry is not ours
+    seen = {}
+
+    def spy(tr, b, first_head, head, globs):
+        seen["first"] = first_head
+        return []
+
+    import harness.fixloop as fl
+
+    orig = fl.base_tests_changed
+    fl.base_tests_changed = spy
+    try:
+        fl.fix_pass_test_violations(SimpleNamespace(cfg={}, tr=None), "PRC-1", base, "9" * 40)
+    finally:
+        fl.base_tests_changed = orig
+    assert seen["first"] == "2" * 40  # compared with the attempt's FIRST head, not the latest
+
+
+def test_the_ledger_still_fails_closed_for_the_budget_too(world):
+    enable(world[3])
+    path = fixloop.ledger_path()
+    path.parent.mkdir(parents=True)
+    path.write_text("[oops")
+    b = Board()
+    r = gate_runner(world, b)
+    assert not fixloop.request_fix(
+        r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1], base="a" * 40
+    )
+    assert path.read_text() == "[oops" and len(b.cards) == 4
+
+
+def test_the_config_names_the_per_kind_budget():
+    import tomllib
+
+    cfg = tomllib.loads((Path(__file__).parent.parent / "harness.host.toml").read_text())
+    assert cfg["fixloop"]["max_per_kind"] == 1 and "max_retries" not in cfg["fixloop"]
+    assert fixloop.settings({"fixloop": {"enabled": True, "max_retries": 1}}) == (
+        True,
+        1,
+    )  # old key still read

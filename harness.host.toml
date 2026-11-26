@@ -160,11 +160,13 @@ cmd_timeout_s = 600
 [gatekeeper]
 host = true
 
-# D1: one automatic fix pass after a failed gate or a proven finding. Off until the reviewer approves
-# switching it on (it needs host = true above, so the retry gates run without a model).
+# D1/D7: automatic fix passes. A ticket attempt (the same key on the same base) gets at most one pass
+# triggered by a failed gate and one triggered by proven review findings, in either order: never more
+# than two, never two of the same kind. A rerun on a new trusted main is a new attempt. Needs host = true
+# above, so the retry gates run without a model.
 [fixloop]
 enabled = true
-max_retries = 1
+max_per_kind = 1
 
 # Per-repository overlays (see src/harness/repos.py): a repo listed here is accepted in a run's
 # repo.txt, and its overlay is laid over this file for that repo's runs.

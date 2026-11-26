@@ -585,7 +585,9 @@ class Runner:
         """After a review-triggered fix pass, run the proof tests stored on the host against the new
         head before the finder looks at it. Still failing, or not runnable, blocks: the finder is
         not deterministic and the implementer may edit tests, so "found nothing" is not "fixed"."""
-        entries = [e for e in fixloop.read_ledger() if e["key"] == key and e["trigger"] == "review"]
+        entries = [
+            e for e in fixloop.attempt_entries(key, self.base) if e["trigger"] == "review"
+        ]  # this attempt's review passes; an old attempt's proofs belong to an old base
         schema_globs = self.cfg["commands"].get("test_globs", ["tests/*"])
         timeout = int(self.cfg.get("gates", {}).get("cmd_timeout_s", 600))
         prove_dir = self.kit / "work" / "prove"
@@ -752,7 +754,7 @@ class Runner:
             d["blocking"]
             and not d["blocking_unproven"]
             and fixloop.request_fix(
-                self, key, cid, "review", fixloop.review_feedback(report), self.repo
+                self, key, cid, "review", fixloop.review_feedback(report), self.repo, base=self.base
             )
         ):
             return f"fix requested for {cid}"  # proven findings only; unproven never retry

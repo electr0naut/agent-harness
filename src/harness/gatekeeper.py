@@ -123,7 +123,9 @@ def run_gatekeeper_once(runner: Runner) -> str:
                      "--metadata", json.dumps(report)]
                 )  # fmt: skip
                 return f"completed {cid}"
-            if fixloop.request_fix(runner, key, cid, "gates", fixloop.gate_feedback(report), repo):
+            if fixloop.request_fix(
+                runner, key, cid, "gates", fixloop.gate_feedback(report), repo, base=base
+            ):
                 return f"fix requested for {cid}"
             runner.kanban(
                 [

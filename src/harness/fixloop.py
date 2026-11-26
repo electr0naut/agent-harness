@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -126,21 +127,53 @@ def base_tests_changed(
 def fix_pass_test_violations(
     runner, key: str, base: str, head: str, root: Path | None = None
 ) -> list[str]:
-    """Base tests the retry edited or deleted; empty unless `key` is on its fix pass."""
-    entries = [e for e in read_ledger(root) if e["key"] == key and e.get("head")]
+    """Base tests a retry edited or deleted, compared with the attempt's FIRST head; empty unless
+    `key` is on a fix pass in this attempt (same base)."""
+    entries = [e for e in attempt_entries(key, base, root) if e.get("head")]
     if not entries:
         return []
     globs = runner.cfg.get("commands", {}).get("test_globs", ["tests/*"])
-    return base_tests_changed(runner.tr, base, entries[-1]["head"], head, globs)
+    return base_tests_changed(runner.tr, base, entries[0]["head"], head, globs)
 
 
 def passes_used(key: str, root: Path | None = None) -> int:
+    """Every pass ever recorded for `key`: used to number the cards, never to decide a budget."""
     return sum(1 for e in read_ledger(root) if e["key"] == key)
 
 
+def attempt_entries(key: str, base: str | None, root: Path | None = None) -> list[dict]:
+    """The ledger entries of one attempt: same key and the same base. An entry written before
+    `base` was recorded matches every base, which fails safe (it can only use up budget)."""
+    return [
+        e for e in read_ledger(root) if e["key"] == key and ("base" not in e or e["base"] == base)
+    ]
+
+
+def kind_used(key: str, base: str | None, trigger: str, root: Path | None = None) -> int:
+    return sum(1 for e in attempt_entries(key, base, root) if e["trigger"] == trigger)
+
+
+_TITLE = re.compile(r"^(?P<key>.+?) · (?P<stage>[a-z]+)(?: \(fix (?P<n>\d+)\))?$")
+
+
+def current_cards(key: str, cards: list[dict]) -> dict[str, dict]:
+    """The live card of each stage: the highest-numbered `(fix N)` card, else the original."""
+    best: dict[str, tuple[int, dict]] = {}
+    for c in cards:
+        m = _TITLE.match(c["title"])
+        if not m or m["key"] != key or c["status"] == "archived":
+            continue
+        n = int(m["n"] or 0)
+        if m["stage"] not in best or n > best[m["stage"]][0]:
+            best[m["stage"]] = (n, c)
+    return {stage: c for stage, (n, c) in best.items()}
+
+
 def settings(cfg: dict) -> tuple[bool, int]:
+    """(enabled, passes allowed per kind). A ticket attempt gets that many gate-triggered passes
+    and that many review-triggered passes, so never more than two kinds of one each."""
     fl = cfg.get("fixloop", {})
-    return bool(fl.get("enabled", False)), int(fl.get("max_retries", 1))
+    return bool(fl.get("enabled", False)), int(fl.get("max_per_kind", fl.get("max_retries", 1)))
 
 
 def gate_feedback(report: dict) -> dict:
@@ -202,30 +235,38 @@ RESERVED = "Reserved for the host runner: do not work this card.\n"
 
 
 def request_fix(
-    runner, key: str, cid: str, trigger: str, feedback: dict, repo: Path, root: Path | None = None
+    runner,
+    key: str,
+    cid: str,
+    trigger: str,
+    feedback: dict,
+    repo: Path,
+    root: Path | None = None,
+    base: str = "",
 ) -> bool:
-    """Set up the one fix pass for `key`. False means: block as before (the caller does that)."""
-    enabled, max_retries = settings(runner.cfg)
+    """Set up a fix pass for `key`, if this attempt (key and base) has not used that kind's pass.
+
+    One gate-triggered and one review-triggered pass per attempt, in either order, never two of
+    the same kind. False means: block as before (the caller does that).
+    """
+    enabled, per_kind = settings(runner.cfg)
     if not enabled:
         return False
     try:
         used = passes_used(key, root)
+        spent = kind_used(key, base, trigger, root)
     except HarnessError as exc:  # fail closed: no pass, the caller blocks as today
         print(f"fix loop refused for {key}: {exc}", file=sys.stderr)
         return False
-    if used >= max_retries:
+    if spent >= per_kind:
         return False
     if not runner.cfg.get("gatekeeper", {}).get("host", False):
         return False  # the retry gates must be run by the host, not by a model
-    board = {
-        c["title"]: c["id"]
-        for c in json.loads(runner.kanban(["list", "--json"]))
-        if c["status"] != "archived"
-    }
+    live = current_cards(key, json.loads(runner.kanban(["list", "--json"])))
     old = {
-        s: board.get(f"{key} · {s}") for s in ("implementer", "gatekeeper", "reviewer", "scribe")
+        s: live[s]["id"] for s in ("implementer", "gatekeeper", "reviewer", "scribe") if s in live
     }
-    if not all(old.values()) or cid not in old.values():
+    if len(old) < 4 or cid not in old.values():
         return False
     if trigger == "review":  # validate first: a refused pass must not use up the ticket's one pass
         try:
@@ -238,6 +279,7 @@ def request_fix(
     entry = {
         "key": key,
         "retry": n,
+        "base": base,
         "trigger": trigger,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "failed_card": cid,
