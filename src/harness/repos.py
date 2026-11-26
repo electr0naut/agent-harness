@@ -43,7 +43,24 @@ def load_overlay(path: Path) -> dict:
         raise HarnessError(f"repo overlay {path} is unreadable: {exc}") from exc
 
 
+def data_modules(cfg: dict) -> list[str]:
+    """`[review] data_modules` (D18): exact repository paths the review may leave out when the
+    runner itself proves the committed file holds only data. Globs are refused: a pattern would
+    cover files nobody has named."""
+    value = cfg.get("review", {}).get("data_modules", [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise HarnessError("[review] data_modules must be a list of paths")
+    for v in value:
+        if any(c in v for c in "*?[]") or v.startswith("/") or ".." in v.split("/"):
+            raise HarnessError(
+                f"[review] data_modules takes exact repository paths, no globs: {v!r}"
+            )
+    return value
+
+
 def effective(cfg: dict, repo: Path, kit: Path) -> dict:
     """The base config with the repo's overlay applied (unchanged when the repo has none)."""
     path = overlay_path(cfg, repo, kit)
-    return merge(cfg, load_overlay(path)) if path else cfg
+    out = merge(cfg, load_overlay(path)) if path else cfg
+    data_modules(out)  # refused at load, not at review time
+    return out

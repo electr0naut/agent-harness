@@ -29,6 +29,9 @@ deps_dir = "/srv/lab/agent-harness/deps/fix-lens/node_modules"
 max_usd_per_card = 5.0
 # Generated and vendored files are not shown to the finder; the prompt lists them with their sizes.
 diff_exclude = ["src/dictionary/*.json", "src/dictionary/LICENSE", "vendor/**"]
+# D18: generated JavaScript the page loads. Exact paths only. The runner leaves one out only when
+# the committed file is nothing but `export default <JSON object or array>;`; otherwise it is reviewed.
+data_modules = ["src/dictionary/fix42.js", "src/dictionary/fix44.js"]
 # D10: a second Claude pass reads the diff against the full ticket text (recorded by the loader) and
 # these design documents. Both are host-only state: the deploy copies the design here from the
 # reviewed product-design repo; nothing under the kit folder is accepted.

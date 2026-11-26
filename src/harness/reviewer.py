@@ -121,6 +121,49 @@ def pack_diff(files: list[tuple[str, str]], limit: int) -> list[str]:
     return chunks
 
 
+_EXPORT = "export default "
+
+
+def _not_json(constant: str):
+    raise ValueError(f"{constant} is not JSON")
+
+
+def data_only(repo: Path, head: str, path: str) -> str | None:
+    """None when `path` AT THE COMMIT `head` is a module that holds only data; else why not (D18).
+
+    Data only: a regular file whose whole text, stripped, is `export default `, then one JSON
+    object or array, then at most one `;`. Read as bytes from the commit, never from a worktree.
+    """
+
+    def run(*args: str) -> bytes:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *GIT_SAFE, *args], capture_output=True, check=False
+        )
+        if proc.returncode != 0:
+            raise HarnessError(f"git {args[0]} failed in {repo}")
+        return proc.stdout
+
+    entry = run("ls-tree", "-z", head, "--", f":(literal){path}")
+    if not entry:
+        return "not present at the head"
+    if not entry.startswith(b"100644 blob "):  # a symlink's text is not the code a page loads
+        return "not a regular, non-executable file"
+    try:
+        text = run("show", "--no-textconv", f"{head}:{path}").decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return "not valid UTF-8"
+    if not text.startswith(_EXPORT):
+        return "does not start with `export default `"
+    literal = text[len(_EXPORT) :].removesuffix(";")
+    try:
+        value = json.loads(literal, parse_constant=_not_json)
+    except (ValueError, RecursionError) as exc:
+        return f"what follows `export default ` is not one JSON value: {str(exc)[:120]}"
+    if not isinstance(value, dict | list):
+        return "the exported value is not an object or an array"
+    return None
+
+
 def review_diff(repo: Path, base: str, head: str, cfg: dict) -> dict:
     """The diff the finder reviews, in chunks, and what was left out.
 
@@ -130,6 +173,7 @@ def review_diff(repo: Path, base: str, head: str, cfg: dict) -> dict:
     review = cfg.get("review", {})
     limit = int(review.get("max_diff_chars", 60000))
     globs = list(review.get("diff_exclude", []))
+    modules = set(repos.data_modules(cfg))
     names = _git(
         repo,
         "diff",
@@ -154,6 +198,12 @@ def review_diff(repo: Path, base: str, head: str, cfg: dict) -> dict:
             "--",
             f":(literal){name}",
         )
+        if name in modules:
+            why = data_only(repo, head, name)
+            if why is None:
+                excluded.append({"path": name, "chars": len(one), "data_only": True})
+                continue
+            print(f"data_modules: {name} is reviewed like any other file: {why}", file=sys.stderr)
         if any(risk.matches(name, g) for g in globs):
             excluded.append({"path": name, "chars": len(one)})
         else:
