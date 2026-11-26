@@ -528,15 +528,25 @@ class Runner:
 
     # --- claude steps ---
     def _claude(
-        self, prompt: str, schema: dict, cwd: Path | None = None, tools: list[str] | None = None
+        self,
+        prompt: str,
+        schema: dict,
+        cwd: Path | None = None,
+        tools: list[str] | None = None,
+        budget: float | None = None,
     ):
+        """One Claude call. `budget` (the spec pass only) replaces the per-call limit for this call;
+        the card's overall budget still applies."""
         cap = float(self.cfg.get("review", {}).get("max_usd_per_card", 3.0))
-        per_call = float(self.cfg.get("claude", {}).get("max_usd_per_call", 0.75))
+        per_call = budget or float(self.cfg.get("claude", {}).get("max_usd_per_call", 0.75))
         if self.cost + per_call > cap:
             raise BudgetError(
                 f"review budget of ${cap:.2f} per card would be exceeded (spent ${self.cost:.2f})"
             )
-        result, cost = self.claude(prompt, schema, cwd, tools)
+        if budget:
+            result, cost = self.claude(prompt, schema, cwd, tools, budget=budget)
+        else:
+            result, cost = self.claude(prompt, schema, cwd, tools)
         self.cost += cost
         return result
 
@@ -604,7 +614,9 @@ class Runner:
             + f"\n\n--- The change (diff) ---\n{diff}{note}"
         )
         with worktree(self.tr, self.sha, self.kit / "work" / "prove") as wt:
-            res = self._claude(prompt, schema, wt, ["Read"])  # reading executes nothing
+            res = self._claude(
+                prompt, schema, wt, ["Read"], budget=float(rev.get("spec_budget_usd", 2.0))
+            )  # reading executes nothing
         validate(res, schema)
         kept, dropped = specs.filter_spec_findings(
             res["findings"], [ticket, *(text for _, text in docs)]
@@ -987,14 +999,14 @@ def qwen_find(prompt: str) -> str:
 def make_claude(cfg: dict) -> Claude:
     cl = cfg.get("claude", {})
 
-    def call(prompt, schema, cwd, tools):
+    def call(prompt, schema, cwd, tools, budget=None):
         argv = [
             cl.get("bin", "claude"),
             "-p",
             "--model",
             cl.get("model", "sonnet"),
             "--max-budget-usd",
-            str(cl.get("max_usd_per_call", 0.75)),
+            str(budget or cl.get("max_usd_per_call", 0.75)),
             "--output-format",
             "json",
             "--json-schema",

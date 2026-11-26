@@ -32,15 +32,17 @@ def setup(world, tmp_path, ticket=TICKET, doc=DESIGN, on=True):
     return host
 
 
-def spec_claude(spec_findings, calls=None, **kw):
+def spec_claude(spec_findings, calls=None, budgets=None, **kw):
     inner = fake_claude(**kw)
 
-    def call(prompt, schema, cwd, tools):
+    def call(prompt, schema, cwd, tools, budget=None):
         if "spec_ref" in schema["properties"].get("findings", {}).get("items", {}).get(
             "properties", {}
         ):
             if calls is not None:
                 calls.append(prompt)
+            if budgets is not None:
+                budgets.append(budget)
             return {"findings": [dict(f) for f in spec_findings]}, 0.03
         return inner(prompt, schema, cwd, tools)
 
@@ -201,7 +203,7 @@ def test_a_diff_too_big_for_one_pass_blocks(world, tmp_path):
 
 def test_a_spec_pass_with_a_bad_reply_blocks_transient(world, tmp_path):
     setup(world, tmp_path)
-    r, k, _ = runner(world, [], lambda p, s, c, t: ({"findings": [{"id": "x"}]}, 0.01))
+    r, k, _ = runner(world, [], lambda p, s, c, t, **kw: ({"findings": [{"id": "x"}]}, 0.01))
     assert r.run_once() == "failed t_9"
 
 
@@ -235,3 +237,49 @@ def test_the_loader_keeps_the_whole_ticket_file(tmp_path):
     f.write_text('+++\nkey = "T-1"\ntitle = "t"\n+++\nbody here\n')
     t = parse_ticket(f)
     assert t.raw == f.read_text() and t.body == "body here"
+
+
+def test_the_spec_call_has_its_own_budget_and_other_calls_keep_the_per_call_limit(world, tmp_path):
+    setup(world, tmp_path)
+    budgets, plain = [], []
+    inner = spec_claude([SPEC_FINDING], budgets=budgets)
+
+    def call(prompt, schema, cwd, tools, **kw):
+        if "refutations" in schema["properties"] or "test_id" in schema["properties"]:
+            plain.append(kw)
+        return inner(prompt, schema, cwd, tools, **kw)
+
+    r, k, run = runner(world, [], call)
+    r.run_once()
+    assert budgets == [2.0]  # the default
+    assert plain and all(kw == {} for kw in plain)  # refuter and prover: no override
+
+
+def test_spec_budget_is_configurable_and_still_bounded_by_the_card_budget(world, tmp_path):
+    setup(world, tmp_path)
+    world[3]["review"]["spec_budget_usd"] = 1.25
+    budgets = []
+    r, k, run = runner(world, [], spec_claude([], budgets=budgets))
+    assert r.run_once() == "completed t_9" and budgets == [1.25]
+    world[3]["review"]["max_usd_per_card"] = 1.0  # card budget below the spec call's limit
+    r2, k2, _ = runner(world, [], spec_claude([]))
+    assert r2.run_once() == "failed t_9" and "budget" in k2.calls[-1][-1]
+
+
+def test_make_claude_passes_the_budget_to_the_cli_only_when_given(monkeypatch):
+    import subprocess
+
+    from harness import reviewer
+
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv[argv.index("--max-budget-usd") + 1])
+        out = json.dumps({"structured_output": {}, "total_cost_usd": 0.1})
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(reviewer.subprocess, "run", fake_run)
+    call = reviewer.make_claude({"claude": {"max_usd_per_call": 0.75}})
+    call("p", {}, None, None)
+    call("p", {}, None, None, budget=2.0)
+    assert seen == ["0.75", "2.0"]
