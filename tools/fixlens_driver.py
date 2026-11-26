@@ -335,6 +335,12 @@ def run_summary(key: str) -> str:
     return "\n".join(out)
 
 
+def head_line(run: Path) -> str:
+    """The latest gated head in full (FXL-8-review): what an approval decision file must name."""
+    head = (jload(run / "gates.json") or {}).get("head")
+    return f"Head the latest gates ran on (full sha): `{head}`" if head else "Head: no gates report yet."
+
+
 def blocked_note(key: str, cards: list[dict]) -> str:
     bad = [c for c in cards if c["status"] == "blocked"]
     lines = []
@@ -350,7 +356,7 @@ def blocked_note(key: str, cards: list[dict]) -> str:
     md = (
         f"# {key}: BLOCKED for a human\n\n"
         + "\n\n".join(lines)
-        + f"\n\nRun files: {files}\n\n{run_summary(key)}\n"
+        + f"\n\nRun files: {files}\n\n{head_line(run)}\n\n{run_summary(key)}\n"
     )
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / f"{key}.md").write_text(md)
