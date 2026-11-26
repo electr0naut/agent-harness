@@ -57,16 +57,41 @@ def state(key: str) -> tuple[str, list[dict]]:
     return ("blocked" if blocked else "running"), cards
 
 
-def wait(key: str) -> tuple[str, list[dict]]:
+def block_id(cards: list[dict]) -> str:
+    """Names one block: each blocked card with how many times it has been blocked, so the same card
+    blocking again after an unblock is a new block even if no poll saw it running."""
+    out = []
+    for c in cards:
+        if c["status"] != "blocked":
+            continue
+        shown = json.loads(
+            sh(["docker", "exec", "-u", "hermes", "hermes", "hermes", "kanban", "show", c["id"],
+                "--json"])
+        )  # fmt: skip
+        n = sum(1 for e in shown.get("events", []) if e.get("kind") == "blocked")
+        out.append(f"{c['id']}-{n}")
+    return "_".join(sorted(out))
+
+
+def wait(key: str, reported: set[str]) -> tuple[str, list[dict], str]:
+    """Until `key` is done, or blocked in a way not reported yet. A block never ends the driver: it
+    keeps polling until the card moves on (D15: an unblock or release applied by the runner)."""
     while True:
-        st, cards = state(key)
-        if st == "blocked":
-            time.sleep(25)  # a fix pass blocks then archives its failed card: look again
+        try:
             st, cards = state(key)
-        if st != "running" and st != "blocked":
-            return st, cards
-        if st == "blocked":
-            return st, cards
+            if st == "done":
+                return st, cards, ""
+            if st == "blocked":
+                time.sleep(25)  # a fix pass blocks then archives its failed card: look again
+                st, cards = state(key)
+                if st == "done":
+                    return st, cards, ""
+                if st == "blocked":
+                    bid = block_id(cards)
+                    if bid not in reported:
+                        return st, cards, bid
+        except (RuntimeError, ValueError, OSError) as exc:  # docker or the board, briefly away
+            print(f"poll failed, trying again: {exc}", flush=True)
         time.sleep(30)
 
 
@@ -225,7 +250,7 @@ def hold_next(key: str, nxt: str | None) -> str:
     body = WORK / f"hold-acceptance-{key}.md"
     body.write_text(f"Hold: hidden acceptance regression after {key}.\nComplete this card to go on.\n")
     kb = ["docker", "exec", "-u", "hermes", "hermes", "hermes", "kanban"]
-    out = sh([*kb, "create", f"HOLD: acceptance regression after {key}", "--body-file", str(body),
+    out = sh([*kb, "create", f"hold before {nxt}" if nxt else f"HOLD: acceptance regression after {key}", "--body-file", str(body),
               "--idempotency-key", f"hold:acc:{key}", "--json"])  # fmt: skip
     hold = json.loads(out)["id"]
     tri = next((c["id"] for c in board() if nxt and c["title"] == f"{nxt} · triage"), None)
@@ -311,8 +336,10 @@ def blocked_note(key: str, cards: list[dict]) -> str:
     return md
 
 
-def publish(key: str, headline: str) -> None:
+def publish(key: str, headline: str, *extra: Path) -> None:
     sh(["git", "add", f"docs/agent-harness/fix-lens/runs/{key}.md"], cwd=PD)
+    for path in extra:
+        sh(["git", "add", str(path.relative_to(PD))], cwd=PD)
     patch = OUT / f"{key}.patch"
     if patch.exists():
         sh(["git", "add", str(patch.relative_to(PD))], cwd=PD)
@@ -357,16 +384,22 @@ def publish(key: str, headline: str) -> None:
 def main() -> int:
     keys = sys.argv[1].split(",") if len(sys.argv) > 1 else KEYS
     t0 = float((WORK / (sys.argv[2] if len(sys.argv) > 2 else "fixlens.start")).read_text())
+    reported: set[str] = set()
     for key in keys:
-        st, cards = wait(key)
-        if st == "blocked":
-            blocked_note(key, cards)
+        while True:
+            st, cards, bid = wait(key, reported)
+            if st != "blocked":
+                break
+            note = blocked_note(key, cards)
+            copy = OUT / f"{key}-block-{bid}.md"  # kept: the landing report replaces <key>.md
+            copy.write_text(note)
             publish(
                 key,
                 f"FIX Lens {key} BLOCKED for a human; the queue holds. Reason in the file; I will not unblock it",
+                copy,
             )
-            print(f"{key} blocked; stopping")
-            return 3
+            reported.add(bid)
+            print(f"{key} blocked ({bid}); still watching", flush=True)
         evidence(key, cards, t0)
         acc, regressed = hidden_suite(key)
         with (OUT / f"{key}.md").open("a") as fh:
@@ -376,8 +409,7 @@ def main() -> int:
             with (OUT / f"{key}.md").open("a") as fh:
                 fh.write(f"\n**The queue holds:** {hold_next(key, nxt)}. Nothing was unblocked.\n")
             publish(key, f"FIX Lens {key} landed, but the hidden suite REGRESSED; the queue holds")
-            print(f"{key} regression; stopping")
-            return 5
+            print(f"{key} regression; the next ticket is held; still watching", flush=True)
         scribe = next(c for c in cards if c["title"] == f"{key} · scribe")
         t0 = float(scribe["completed_at"] or time.time())
         publish(key, f"FIX Lens {key} completed on the trusted main: patch and evidence")
