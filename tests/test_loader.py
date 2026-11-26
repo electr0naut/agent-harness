@@ -220,3 +220,43 @@ def test_partial_reload_finds_the_blockers_scribe_on_the_board(tmp_path):
 class FakeKanban2(FakeKanban):
     def __call__(self, args):
         return "[]" if args[0] == "list" else super().__call__(args)
+
+
+# ---- D8: the card text states the real write rule ----
+
+OLD_LINE = "Write files with the file-writing tool, never with shell redirection or heredocs."
+
+
+def test_every_stage_body_carries_the_real_write_rule_and_none_the_old_line():
+    from pathlib import Path
+
+    from harness.loader import STAGES, Ticket, stage_body
+
+    for stage in STAGES:
+        body = stage_body(stage, Ticket("K-1", "t", 1), Path("/r"), Path("/k"))
+        assert OLD_LINE not in body, stage
+        assert "`write_file` works only under /opt/data" in body, stage
+        assert f"/opt/data/profiles/{stage}/cache/scratch/" in body, stage  # that profile's folder
+        assert "run it with the terminal tool" in body and "Never use `execute_code`" in body, stage
+        assert "/srv/lab/agent-harness/work" in body, stage
+
+
+def test_the_fix_pass_body_carries_the_rule_too():
+    from pathlib import Path
+
+    from harness import fixloop
+
+    body = fixloop.implementer_body("K-1", 1, Path("/r"), Path("/k/work/runs/K-1"), Path("/k"))
+    assert OLD_LINE not in body and "never with shell redirection" not in body.split("Finish by")[0]
+    assert "`write_file` works only under /opt/data" in body
+    assert "/opt/data/profiles/implementer/cache/scratch/" in body
+    assert "Never use `execute_code`, shell redirection or heredocs." in body
+
+
+def test_the_rule_points_at_a_folder_the_safe_root_allows():
+    from harness.loader import write_rule
+
+    assert "/opt/data/profiles/planner/cache/scratch/" in write_rule("planner")
+    assert (
+        write_rule("planner").count("/opt/data") >= 2
+    )  # the root and the scratch folder inside it

@@ -106,6 +106,17 @@ def link_deps(repo: Path, cfg: dict) -> None:
         link.symlink_to(deps)
 
 
+def write_rule(profile: str) -> str:
+    """How a worker creates files: the file tool only reaches /opt/data (HERMES_WRITE_SAFE_ROOT)."""
+    scratch = f"/opt/data/profiles/{profile}/cache/scratch/"
+    return (
+        "Writing files: `write_file` works only under /opt/data. To create or change a file under "
+        f"/srv/lab/agent-harness/work, write a short Python script into {scratch} with "
+        "`write_file` and run it with the terminal tool (the script writes the file). "
+        "Never use `execute_code`, shell redirection or heredocs."
+    )
+
+
 def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
     run = kit / "work" / "runs" / t.key
     sch = kit / "schemas"
@@ -114,7 +125,7 @@ def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
         f"Ticket {t.key}: {t.title}. The ticket text is in the parent task results.\n"
         f"Work folder for this ticket's JSON files: {run} (create it if missing).\n"
         f"Fixture repository: {repo} (local only; never push, never add a remote).\n"
-        "Write files with the file-writing tool, never with shell redirection or heredocs.\n"
+        f"{write_rule(stage)}\n"
         "Finish by calling kanban_complete with a short summary and the stage's JSON as metadata, "
         "or kanban_block with a reason.\n\n"
     )

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from . import HarnessError
-from .loader import create_card
+from .loader import create_card, write_rule
 from .trusted import TRUSTED_ROOT
 
 MAX_FEEDBACK_CHARS = 12000
@@ -270,9 +270,8 @@ def _clip(feedback: dict) -> dict:
 def _common(key: str, repo: Path, run: Path) -> str:
     return (
         f"Ticket {key}, fix pass. Work folder: {run}. Repository: {repo} (local only; never push, "
-        "never add a remote).\nWrite files with the file-writing tool, never with shell "
-        "redirection or heredocs.\nFinish by calling kanban_complete with a short summary and the "
-        "stage's JSON as metadata, or kanban_block with a reason.\n\n"
+        f"never add a remote).\n{write_rule('implementer')}\nFinish by calling kanban_complete "
+        "with a short summary and the stage's JSON as metadata, or kanban_block with a reason.\n\n"
     )
 
 
