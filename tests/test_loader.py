@@ -130,7 +130,9 @@ _REAL = load
 
 @pytest.fixture(autouse=True)
 def _no_trusted(request, monkeypatch, tmp_path_factory):
-    monkeypatch.setattr("harness.queue.TRUSTED_ROOT", tmp_path_factory.mktemp("state") / "trusted")
+    state = tmp_path_factory.mktemp("state") / "trusted"
+    monkeypatch.setattr("harness.queue.TRUSTED_ROOT", state)
+    monkeypatch.setattr("harness.risk.TRUSTED_ROOT", state)  # labels.json and tickets/ too
     if "creates_the_trusted" not in request.node.name:
         monkeypatch.setattr("harness.loader.trusted.init_or_sync", lambda *a, **k: None)
 
@@ -260,3 +262,17 @@ def test_the_rule_points_at_a_folder_the_safe_root_allows():
     assert (
         write_rule("planner").count("/opt/data") >= 2
     )  # the root and the scratch folder inside it
+
+
+def test_a_real_load_records_each_tickets_full_text_on_the_host(tmp_path):
+    root = tmp_path / "state" / "trusted"
+    repo = tmp_path / "repo"
+    kit = tmp_path / "kit"
+    t = ticket("PRC-1", 1)
+    t.raw = "+++\nkey = 'PRC-1'\n+++\nfull text\n"
+    k = FakeKanban()
+    try:
+        load([t], k, repo, kit=kit, trusted_root=root)
+    except Exception:  # the fake repo may not be a git repo: the record happens before any card
+        pass
+    assert (tmp_path / "state" / "tickets" / "PRC-1.md").read_text() == t.raw

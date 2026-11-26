@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, fixloop, hostkit, queue, repos, risk, trusted
+from . import HarnessError, fixloop, hostkit, queue, repos, risk, specs, trusted
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
 
 KIT = Path("/srv/lab/agent-harness")  # the work folder lives here; the CODE does not have to
@@ -548,6 +548,12 @@ class Runner:
             "enforced elsewhere). You can only read. Verdict: refuted, stands or unsure."
             "\n\nAcceptance criteria:\n"
             + criteria
+            + (
+                "\n\nThis finding quotes the ticket or design in `spec_ref`. Judge it against "
+                "that quote, not only against the acceptance criteria above."
+                if f.get("spec_ref")
+                else ""
+            )
             + f"\n\nFinding: {json.dumps(f)}\n\nCode around the finding (head):\n"
             + excerpt(self.tr, self.sha, f["file"], f["line"])
         )
@@ -563,6 +569,49 @@ class Runner:
             "reason": "no verdict returned",
             "counter_evidence": "",
         }
+
+    def spec_pass(self, ticket: str, docs: list[tuple[str, str]], plan: dict) -> tuple[list, list]:
+        """D10: one Claude call that reads the diff against the full ticket and the spec documents
+        (all host-only) and returns deviations, each with a verbatim `spec_ref`. Findings whose
+        quote is not in those texts are dropped. Over budget raises BudgetError (a transient
+        block): a ticket is never passed without this pass."""
+        rev = self.cfg.get("review", {})
+        diff = "\n".join(plan["chunks"])
+        if len(diff) > int(rev.get("spec_max_chars", 400000)):
+            raise specs.SpecInputError(
+                f"the diff is {len(diff)} chars, too large for one spec pass; "
+                "raise [review] spec_max_chars or split the ticket"
+            )
+        schema = load_schema("spec_findings", self.code_root)
+        listed = "".join(f"\n\n--- Design document: {name} ---\n{text}" for name, text in docs)
+        note = ""
+        if plan["excluded"]:
+            names = ", ".join(e["path"] for e in plan["excluded"])
+            note = f"\n\nNot shown (generated or vendored, left out by configuration): {names}."
+        prompt = (
+            "You check a code change against the SPECIFICATION it must follow, not against style. "
+            "Report only deviations from the quoted text below: interfaces and names, the rules "
+            "in the design, and reference values or examples in the ticket (work the reference "
+            "inputs through the code and compare with the stated outputs). Never report style, "
+            "naming taste or things the text does not say. The repository at the change is your "
+            "working directory; you can only read. For every finding, `spec_ref` must be one "
+            "sentence or clause copied word for word from the ticket or a design document, the "
+            "text the code deviates from; give the file and the changed line nearest the "
+            "deviation, and a concrete input and the wrong output in `failure`. If there is no "
+            "deviation, return an empty list.\n\n--- Ticket (full text) ---\n"
+            + ticket
+            + listed
+            + f"\n\n--- The change (diff) ---\n{diff}{note}"
+        )
+        with worktree(self.tr, self.sha, self.kit / "work" / "prove") as wt:
+            res = self._claude(prompt, schema, wt, ["Read"])  # reading executes nothing
+        validate(res, schema)
+        kept, dropped = specs.filter_spec_findings(
+            res["findings"], [ticket, *(text for _, text in docs)]
+        )
+        for f in kept:
+            f["source"] = "spec"
+        return kept, dropped
 
     def find_findings(self, prompt: str, schema: dict, run_dir: Path, tag: str = "") -> dict:
         """Ask the finder; take the first object in the reply that validates. One re-ask, no more.
@@ -711,6 +760,13 @@ class Runner:
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         plan = review_diff(self.tr, base, self.sha, self.cfg)  # raises DiffTooLarge: a block
+        spec_on = bool(self.cfg.get("review", {}).get("spec_pass", False))
+        ticket_text, spec_docs = "", []
+        if spec_on:  # host-only inputs, read before anything is spent; missing means a block
+            ticket_text = specs.read_ticket(key, self.trusted_root)
+            spec_docs = specs.read_spec_docs(
+                list(self.cfg.get("review", {}).get("spec_docs", [])), self.kit
+            )
         find_schema = load_schema("findings", self.code_root)
         self.recheck_stored_proofs(key)  # a proven bug stays proven until its test passes
         note = ""
@@ -734,6 +790,10 @@ class Runner:
             )
             tag = f"c{i}-" if n_chunks > 1 else ""
             merged += self.find_findings(prompt, find_schema, run_dir, tag)["findings"]
+        spec_dropped: list[dict] = []
+        if spec_on:
+            spec_found, spec_dropped = self.spec_pass(ticket_text, spec_docs, plan)
+            merged += spec_found
         for n, f in enumerate(merged, 1):  # ids are per reply: renumber across the chunks
             f["id"] = f"F{n}"
         found = {"findings": merged}
@@ -782,6 +842,11 @@ class Runner:
             "diff_chars": plan["diff_chars"],
             "excluded": plan["excluded"],
             "chunks": n_chunks,
+            "spec_pass": {
+                "ran": spec_on,
+                "docs": [name for name, _ in spec_docs],
+                "dropped": spec_dropped,
+            },
             "cost_usd": round(self.cost, 4),
         }
         for name in ("findings", "refutations", "proofs"):
@@ -832,7 +897,7 @@ class Runner:
         threading.Thread(target=beat, daemon=True).start()
         try:
             report = self.review(key, self.kit / "work" / "runs" / key)
-        except (RunFileError, fixloop.StillBroken) as exc:
+        except (RunFileError, specs.SpecInputError, fixloop.StillBroken) as exc:
             stop.set()
             self.kanban(["block", cid, "--kind", "needs_input", f"reviewer runner: {exc}"])
             return f"blocked {cid}"

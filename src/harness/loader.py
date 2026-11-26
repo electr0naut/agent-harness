@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError, queue, repos, risk, trusted
+from . import HarnessError, queue, repos, risk, specs, trusted
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
@@ -33,6 +33,7 @@ class Ticket:
     blocked_by: list[str] = field(default_factory=list)
     labels: list[str] = field(default_factory=list)
     body: str = ""
+    raw: str = ""  # the whole file: front matter and body
 
 
 def parse_ticket(path: Path) -> Ticket:
@@ -49,6 +50,7 @@ def parse_ticket(path: Path) -> Ticket:
             blocked_by=list(meta.get("blocked_by", [])),
             labels=list(meta.get("labels", [])),
             body=m.group(2).strip(),
+            raw=text,
         )
     except (KeyError, tomllib.TOMLDecodeError) as exc:
         raise HarnessError(f"{path}: bad front matter ({exc!r})") from exc
@@ -211,6 +213,7 @@ def load(
     if not dry_run:
         queue.write_queue(order(tickets, allow_external=True), trusted_root)
         risk.record_labels(tickets, trusted_root)  # host-only: the review's tier reads them
+        specs.record_tickets(tickets, trusted_root)  # host-only: the spec pass reads them
     prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
     if hold and not dry_run:
         cdir.mkdir(parents=True, exist_ok=True)

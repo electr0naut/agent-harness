@@ -26,6 +26,11 @@ deps_dir = "/srv/lab/agent-harness/deps/fix-lens/node_modules"
 [review]
 # Generated and vendored files are not shown to the finder; the prompt lists them with their sizes.
 diff_exclude = ["src/dictionary/*.json", "src/dictionary/LICENSE", "vendor/**"]
+# D10: a second Claude pass reads the diff against the full ticket text (recorded by the loader) and
+# these design documents. Both are host-only state: the deploy copies the design here from the
+# reviewed product-design repo; nothing under the kit folder is accepted.
+spec_pass = true
+spec_docs = ["~/.local/state/agent-harness/specs/fix-lens/technical-design.md"]
 prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run {{file}} -t {{name_re}} --reporter=junit --outputFile={xml}"
 proof_failure_types = ["AssertionError"]
 
