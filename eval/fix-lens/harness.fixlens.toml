@@ -24,6 +24,8 @@ no_tests_exit_codes = []
 deps_dir = "/srv/lab/agent-harness/deps/fix-lens/node_modules"
 
 [review]
+# Generated and vendored files are not shown to the finder; the prompt lists them with their sizes.
+diff_exclude = ["src/dictionary/*.json", "src/dictionary/LICENSE", "vendor/**"]
 prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run {{file}} -t {{name_re}} --reporter=junit --outputFile={xml}"
 proof_failure_types = ["AssertionError"]
 

@@ -74,6 +74,86 @@ def changed_lines(repo: Path, base: str, head: str) -> dict[str, set[int]]:
     return out
 
 
+class DiffTooLarge(RunFileError):
+    """A part of the diff cannot be shown to the finder in one piece: block, never review half."""
+
+
+def _split_hunks(path: str, text: str, limit: int) -> list[str]:
+    """One file's diff as pieces of at most `limit` characters: whole hunks, each with a header."""
+    if len(text) <= limit:
+        return [text]
+    head, sep, rest = text.partition("\n@@ ")
+    pieces = [f"{head}\n@@ {h}" for h in rest.split("\n@@ ")] if sep else [text]
+    for piece in pieces:
+        if len(piece) > limit:
+            raise DiffTooLarge(
+                f"diff too large to review: one hunk of {path} is {len(piece)} characters "
+                f"(limit {limit})"
+            )
+    return pieces
+
+
+def pack_diff(files: list[tuple[str, str]], limit: int) -> list[str]:
+    """Pack per-file diffs into chunks of at most `limit` characters, in order; a file that does
+    not fit is split by hunks. Every character of every file lands in exactly one chunk."""
+    chunks: list[str] = []
+    cur = ""
+    for path, text in files:
+        for piece in _split_hunks(path, text, limit):
+            if cur and len(cur) + len(piece) > limit:
+                chunks.append(cur)
+                cur = ""
+            cur += piece
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def review_diff(repo: Path, base: str, head: str, cfg: dict) -> dict:
+    """The diff the finder reviews, in chunks, and what was left out.
+
+    `[review] diff_exclude` globs (generated or vendored files) are left out and listed with their
+    sizes; `[review] max_diff_chars` is the size of one chunk. Nothing is ever cut silently.
+    """
+    review = cfg.get("review", {})
+    limit = int(review.get("max_diff_chars", 60000))
+    globs = list(review.get("diff_exclude", []))
+    names = _git(
+        repo,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        base,
+        head,
+    ).split("\0")
+    kept, excluded = [], []
+    for name in filter(None, names):
+        one = _git(
+            repo,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-U5",
+            base,
+            head,
+            "--",
+            f":(literal){name}",
+        )
+        if any(risk.matches(name, g) for g in globs):
+            excluded.append({"path": name, "chars": len(one)})
+        else:
+            kept.append((name, one))
+    return {
+        "files": [n for n, _ in kept],
+        "chunks": pack_diff(kept, limit),
+        "excluded": excluded,
+        "diff_chars": sum(len(t) for _, t in kept),
+    }
+
+
 def changed_paths(repo: Path, base: str, head: str) -> list[str]:
     """Every path the diff touches, on both sides: a deleted file is listed, and a rename shows up
     as the old name plus the new one (`--no-renames`). `changed_lines` only sees added lines."""
@@ -484,7 +564,7 @@ class Runner:
             "counter_evidence": "",
         }
 
-    def find_findings(self, prompt: str, schema: dict, run_dir: Path) -> dict:
+    def find_findings(self, prompt: str, schema: dict, run_dir: Path, tag: str = "") -> dict:
         """Ask the finder; take the first object in the reply that validates. One re-ask, no more.
 
         A malformed reply never means "no findings": if both replies fail, the card blocks.
@@ -499,7 +579,7 @@ class Runner:
                     "JSON object with the findings, no schema, no prose."
                 )
             raw = self.find(ask)
-            (run_dir / f"find-raw-{n}.txt").write_text(raw)
+            (run_dir / f"find-raw-{tag}{n}.txt").write_text(raw)
             error = "no JSON object in the reply"
             for obj in parse_json_objects(raw):
                 try:
@@ -630,16 +710,33 @@ class Runner:
             raise RunFileError("base.txt names a commit that is not in the repository")
         acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
-        diff = _git(self.tr, "diff", "--no-ext-diff", "--no-textconv", "-U5", base, self.sha)[
-            :60000
-        ]
+        plan = review_diff(self.tr, base, self.sha, self.cfg)  # raises DiffTooLarge: a block
         find_schema = load_schema("findings", self.code_root)
-        prompt = (
-            f"Review this diff against the acceptance criteria.\n\n{criteria}\n\nDiff:\n{diff}\n\n"
-            f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
-        )
         self.recheck_stored_proofs(key)  # a proven bug stays proven until its test passes
-        found = self.find_findings(prompt, find_schema, run_dir)
+        note = ""
+        if plan["excluded"]:
+            listed = ", ".join(f"{e['path']} ({e['chars']} chars)" for e in plan["excluded"])
+            note = (
+                f"\n\nNot shown (generated or vendored files, left out by configuration): {listed}."
+            )
+        merged: list[dict] = []
+        n_chunks = len(plan["chunks"])
+        for i, chunk in enumerate(plan["chunks"], 1):
+            part = (
+                f" (part {i} of {n_chunks}; the other parts hold the other files)"
+                if n_chunks > 1
+                else ""
+            )
+            prompt = (
+                f"Review this diff against the acceptance criteria.\n\n{criteria}\n\n"
+                f"Diff{part}:\n{chunk}{note}\n\n"
+                f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
+            )
+            tag = f"c{i}-" if n_chunks > 1 else ""
+            merged += self.find_findings(prompt, find_schema, run_dir, tag)["findings"]
+        for n, f in enumerate(merged, 1):  # ids are per reply: renumber across the chunks
+            f["id"] = f"F{n}"
+        found = {"findings": merged}
         kept, dropped = filter_findings(
             found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
         )
@@ -682,6 +779,9 @@ class Runner:
             "decision": decision,
             "skipped_budget": skipped,
             "risk": {**tier, "refuter_skipped": skip_refute},
+            "diff_chars": plan["diff_chars"],
+            "excluded": plan["excluded"],
+            "chunks": n_chunks,
             "cost_usd": round(self.cost, 4),
         }
         for name in ("findings", "refutations", "proofs"):

@@ -66,6 +66,10 @@ low_risk_globs = ["docs/*", "*.md"]
 low_risk_labels = ["docs", "chore"]
 
 [review]
+# The finder gets the diff in chunks of at most max_diff_chars (never cut silently); diff_exclude
+# globs (generated or vendored files) are left out and listed. A hunk that cannot fit blocks.
+max_diff_chars = 60000
+diff_exclude = []
 confidence_block = 80
 min_confidence = 50
 max_fix_loops = 2
