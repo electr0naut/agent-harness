@@ -224,6 +224,27 @@ Decision: {review.get("decision")}
     return md
 
 
+# Runs harness.acceptance once, keeping the rows its scoring run returned, so the failing tests can
+# be named without putting the hidden tests on disk a second time.
+NAMED = """
+import sys
+from harness import acceptance, score
+seen = []
+real = score.score
+def keep(*a, **k):
+    seen.append(real(*a, **k))
+    return seen[-1]
+score.score = keep
+code = acceptance.main(sys.argv[1:])
+if seen:
+    _sha, rows, names = seen[-1]
+    bad = [(t, s) for t, s in rows if s != "pass" and t.split(" > ")[0].rsplit("/", 1)[-1] in names]
+    print("\\nFailing hidden tests, by name:\\n")
+    print("\\n".join(f"- `{t}` ({s})" for t, s in sorted(bad)) or "- none")
+raise SystemExit(code)
+"""
+
+
 def hidden_suite(key: str) -> tuple[str, bool]:
     """Run the hidden acceptance suite on the trusted main with the deployed kit (D10).
     Returns (markdown for FXL-<n>.md, regression?). Not enabled until the host folder exists."""
@@ -231,7 +252,7 @@ def hidden_suite(key: str) -> tuple[str, bool]:
         return "Hidden acceptance suite: not enabled (no host-only folder yet).", False
     p = subprocess.run(
         [
-            sys.executable, "-m", "harness.acceptance", "--repo", str(WORK / "fix-lens"),
+            sys.executable, "-B", "-c", NAMED, "--repo", str(WORK / "fix-lens"),
             "--hidden", str(HIDDEN), "--history", str(HISTORY), "--ticket", key, "--markdown",
         ],  # fmt: skip
         env={**os.environ, "PYTHONPATH": str(HOST_KIT / "src")},
