@@ -1,12 +1,13 @@
 """D13: record a person's approval of one fix-pass edit to base tests (host only, operator only).
 
-  python tools/approve_test_edit.py KEY --head SHA --files F [F ...] --reason "..." [--base SHA | --repo NAME]
+  python tools/approve_test_edit.py KEY --head SHA --files F [F ...] --reason "..."
+      [--base SHA | --repo NAME]
 
-Run it after a review file approves the exact edit. It appends an `approved_test_edit` entry (key,
-base, head, files, reason, time) to ~/.local/state/agent-harness/fix-ledger.json. The gatekeeper then
-ignores exactly those files at exactly that head; any other file, or a later head, still blocks.
-It is not a fix pass and never counts toward a budget. Without --base, the base is the trusted
-`main` of --repo (default fix-lens).
+Run it after a review file approves the exact edit. It appends an `approved_test_edit` entry
+(key, base, head, files, reason, time) to ~/.local/state/agent-harness/fix-ledger.json. The
+gatekeeper then ignores exactly those files at exactly that head; any other file, or a later
+head, still blocks. It is not a fix pass and never counts toward a budget. Without --base, the
+base is the trusted `main` of --repo (default fix-lens).
 """
 
 from __future__ import annotations
