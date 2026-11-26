@@ -53,6 +53,14 @@ def unit_text(dest: Path) -> str:
     )
 
 
+def install_unit(dest: Path, runner: Run = run) -> None:
+    unit = Path.home() / ".config" / "systemd" / "user" / "harness-reviewer.service"
+    if unit.exists():
+        shutil.copyfile(unit, unit.with_suffix(".service.bak"))
+    unit.write_text(unit_text(dest))
+    runner(["systemctl", "--user", "daemon-reload"], None)
+
+
 def deploy(
     sha: str, dest: Path, origin: str, state: Path, runner: Run = run, container: str = "hermes"
 ) -> dict:
@@ -97,11 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         info = deploy(args.sha, Path(args.dest), origin, hostkit.STATE)
         if args.install_unit:
-            unit = Path.home() / ".config" / "systemd" / "user" / "harness-reviewer.service"
-            if unit.exists():
-                shutil.copyfile(unit, unit.with_suffix(".service.bak"))
-            unit.write_text(unit_text(Path(args.dest)))
-            run(["systemctl", "--user", "daemon-reload"])
+            install_unit(Path(args.dest))
     except HarnessError as exc:
         print(f"deploy refused: {exc}", file=sys.stderr)
         return 2
