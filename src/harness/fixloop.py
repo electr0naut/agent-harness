@@ -30,6 +30,65 @@ from .trusted import TRUSTED_ROOT
 MAX_FEEDBACK_CHARS = 12000
 
 
+def _derive_base(
+    entry: dict, kit: Path, trusted_root: Path | None, names: tuple[str, ...]
+) -> str | None:
+    """merge-base(entry head, trusted main) in the host-only trusted repo, or None if unresolvable.
+
+    The run folder is container-writable, so only its `repo.txt` is read, and only through the same
+    validation the runner uses (an allowed repository); the answer itself comes from git.
+    """
+    from . import trusted
+    from .gates import _git
+    from .reviewer import read_run_files
+
+    head, fb = entry.get("head"), entry.get("feedback_file")
+    if not head or not fb or not re.fullmatch(r"[0-9a-f]{40}", str(head)):
+        return None
+    run = Path(fb).parent
+    try:
+        repo, _branch, _base = read_run_files(
+            run, entry["key"], kit, kit / "work" / "fixture-repo", names
+        )
+        tr = trusted.trusted_repo(repo, trusted_root)
+        if not tr.exists() or not trusted.has_commit(tr, head):
+            return None
+        out = _git(tr, "merge-base", head, trusted.trusted_main(tr)).strip()
+    except (HarnessError, OSError):
+        return None
+    return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
+
+
+def migrate_legacy_bases(
+    kit: Path,
+    names: tuple[str, ...] = (),
+    root: Path | None = None,
+    trusted_root: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Give every ledger entry written before D7 a `base` (computed, never edited by hand).
+
+    An unresolvable entry stays as it is, which fails safe. The change is written atomically after a
+    copy of the old file is kept as `fix-ledger.json.bak`. A corrupt ledger raises (fails closed).
+    """
+    entries = read_ledger(root)
+    changed, left = [], []
+    for e in entries:
+        if "base" in e:
+            continue
+        base = _derive_base(e, kit, trusted_root, names)
+        if base:
+            e["base"] = base
+            changed.append({"key": e["key"], "retry": e.get("retry"), "base": base})
+        else:
+            left.append({"key": e["key"], "retry": e.get("retry")})
+    if changed and not dry_run:
+        path = ledger_path(root)
+        shutil.copyfile(path, path.with_name(path.name + ".bak"))
+        write_ledger(entries, root)
+    return {"changed": changed, "left_alone": left, "dry_run": dry_run}
+
+
 class StillBroken(HarnessError):
     """A stored proof still fails (or cannot be run) on the retry's head."""
 
@@ -242,7 +301,8 @@ def request_fix(
     feedback: dict,
     repo: Path,
     root: Path | None = None,
-    base: str = "",
+    *,
+    base: str,
 ) -> bool:
     """Set up a fix pass for `key`, if this attempt (key and base) has not used that kind's pass.
 
@@ -333,4 +393,4 @@ def request_fix(
     return True
 
 
-__all__ = ["StillBroken", "gate_feedback", "request_fix", "review_feedback"]
+__all__ = ["StillBroken", "gate_feedback", "migrate_legacy_bases", "request_fix", "review_feedback"]

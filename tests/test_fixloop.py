@@ -139,7 +139,7 @@ def test_disabled_or_gateway_gatekeeper_blocks_as_today(world):
     b = Board()
     r = gate_runner(world, b)
     r.cfg["gatekeeper"] = {"host": False}
-    assert not fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {}, world[1])
+    assert not fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {}, world[1], base="")
 
 
 def test_the_ledger_is_outside_anything_the_container_can_write(world, tmp_path):
@@ -159,9 +159,11 @@ def test_a_crash_while_creating_cards_still_uses_up_the_pass(world):
 
     r.kanban = boom
     with pytest.raises(RuntimeError):
-        fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1])
+        fixloop.request_fix(
+            r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1], base=""
+        )
     assert len(fixloop.read_ledger()) == 1
-    assert not fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {}, world[1])
+    assert not fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {}, world[1], base="")
 
 
 # ---- review side ----
@@ -361,7 +363,9 @@ def test_a_card_that_cannot_be_blocked_does_not_undo_the_pass(world):
         return b(args)
 
     r.kanban = strict
-    assert fixloop.request_fix(r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1])
+    assert fixloop.request_fix(
+        r, "PRC-1", b.old["gatekeeper"], "gates", {"failing": {}}, world[1], base=""
+    )
     assert b.cards[b.old["gatekeeper"]]["status"] == "archived" and len(fixloop.read_ledger()) == 1
 
 
@@ -422,10 +426,10 @@ def test_a_proven_finding_without_a_proof_source_refuses_the_pass_and_keeps_it(w
         ]
     }  # noqa: E501
     n_cards = len(b.cards)
-    assert not fixloop.request_fix(r, "PRC-1", b.old["reviewer"], "review", bad, world[1])
+    assert not fixloop.request_fix(r, "PRC-1", b.old["reviewer"], "review", bad, world[1], base="")
     assert fixloop.read_ledger() == [] and len(b.cards) == n_cards  # the one pass is not used up
     assert not fixloop.request_fix(
-        r, "PRC-1", b.old["reviewer"], "review", {"proven": []}, world[1]
+        r, "PRC-1", b.old["reviewer"], "review", {"proven": []}, world[1], base=""
     )
     assert fixloop.read_ledger() == []
 
@@ -695,3 +699,131 @@ def test_the_config_names_the_per_kind_budget():
         True,
         1,
     )  # old key still read
+
+
+def test_base_is_a_required_argument_of_request_fix(world):
+    import inspect
+
+    p = inspect.signature(fixloop.request_fix).parameters["base"]
+    assert p.default is inspect.Parameter.empty and p.kind is inspect.Parameter.KEYWORD_ONLY
+    enable(world[3])
+    b = Board()
+    with pytest.raises(
+        TypeError
+    ):  # a caller that forgets it fails loudly instead of matching no base
+        fixloop.request_fix(
+            gate_runner(world, b), "PRC-1", b.old["gatekeeper"], "gates", {}, world[1]
+        )
+
+
+# ---- migrating pre-D7 ledger entries ----
+
+
+def migration_world(tmp_path):
+    """A work repo with a trusted repo, branch harness/K1 forked from main, and its run folder."""
+    import subprocess
+
+    from harness import trusted
+
+    kit = tmp_path / "kit"
+    repo = kit / "work" / "fixture-repo"
+    repo.mkdir(parents=True)
+
+    def git(*a, cwd=repo):
+        return subprocess.run(
+            ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@e.invalid", *a],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+
+    git("init", "-q", "-b", "main")
+    (repo / "a.txt").write_text("a")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    troot = tmp_path / "state" / "trusted"
+    trusted.init_or_sync(repo, kit / "work", troot)
+    git("checkout", "-q", "-b", "harness/K1")
+    (repo / "b.txt").write_text("b")
+    git("add", "-A")
+    git("commit", "-q", "-m", "first attempt")
+    head = git("rev-parse", "HEAD")
+    git("checkout", "-q", "--detach")
+    tr = trusted.ensure(repo, troot)
+    trusted.fetch_branch(tr, repo, "harness/K1")
+    run = kit / "work" / "runs" / "K1"
+    run.mkdir(parents=True)
+    (run / "base.txt").write_text(base + "\n")
+    (run / "repo.txt").write_text(f"{repo}\n")
+    entry = {
+        "key": "K1",
+        "retry": 1,
+        "trigger": "gates",
+        "head": head,
+        "feedback_file": str(run / "fix-1.json"),
+    }
+    return kit, troot, base, head, entry
+
+
+def test_a_legacy_entry_gets_the_merge_base_with_the_trusted_main_and_a_backup(tmp_path):
+    kit, troot, base, head, entry = migration_world(tmp_path)
+    fixloop.write_ledger([entry])
+    out = fixloop.migrate_legacy_bases(kit, trusted_root=troot)
+    assert out["changed"] == [{"key": "K1", "retry": 1, "base": base}] and out["left_alone"] == []
+    assert fixloop.read_ledger()[0]["base"] == base
+    bak = fixloop.ledger_path().with_name("fix-ledger.json.bak")
+    assert bak.exists() and "base" not in json.loads(bak.read_text())[0]  # the old file, untouched
+    # idempotent: a second run changes nothing and writes no second backup
+    before = bak.read_text()
+    assert fixloop.migrate_legacy_bases(kit, trusted_root=troot)["changed"] == []
+    assert bak.read_text() == before
+
+
+def test_an_entry_that_cannot_be_resolved_is_left_alone(tmp_path):
+    kit, troot, base, head, entry = migration_world(tmp_path)
+    unknown = {**entry, "key": "K2", "head": "0" * 40}  # not in the trusted repo
+    nohead = {k: v for k, v in entry.items() if k != "head"} | {"key": "K3"}
+    badrepo = {**entry, "key": "K4"}
+    (kit / "work" / "runs" / "K4").mkdir(parents=True)
+    (kit / "work" / "runs" / "K4" / "base.txt").write_text(base + "\n")
+    (kit / "work" / "runs" / "K4" / "repo.txt").write_text("/home/ubay\n")  # not an allowed repo
+    badrepo["feedback_file"] = str(kit / "work" / "runs" / "K4" / "fix-1.json")
+    fixloop.write_ledger([unknown, nohead, badrepo])
+    out = fixloop.migrate_legacy_bases(kit, trusted_root=troot)
+    assert out["changed"] == [] and len(out["left_alone"]) == 3
+    assert all(
+        "base" not in e for e in fixloop.read_ledger()
+    )  # fails safe: they still count everywhere
+    assert (
+        not fixloop.ledger_path().with_name("fix-ledger.json.bak").exists()
+    )  # nothing changed, no backup
+
+
+def test_entries_that_already_have_a_base_are_not_touched_and_dry_run_writes_nothing(tmp_path):
+    kit, troot, base, head, entry = migration_world(tmp_path)
+    done = {**entry, "key": "K9", "base": "a" * 40}
+    fixloop.write_ledger([done, entry])
+    text = fixloop.ledger_path().read_text()
+    out = fixloop.migrate_legacy_bases(kit, trusted_root=troot, dry_run=True)
+    assert out["dry_run"] and len(out["changed"]) == 1 and fixloop.ledger_path().read_text() == text
+    fixloop.migrate_legacy_bases(kit, trusted_root=troot)
+    entries = fixloop.read_ledger()
+    assert entries[0]["base"] == "a" * 40 and entries[1]["base"] == base
+
+
+def test_a_corrupt_ledger_stops_the_migration_untouched(tmp_path):
+    kit, troot, *_ = migration_world(tmp_path)
+    path = fixloop.ledger_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{oops")
+    with pytest.raises(HarnessError, match="corrupt"):
+        fixloop.migrate_legacy_bases(kit, trusted_root=troot)
+    assert path.read_text() == "{oops"
+
+
+def test_the_migrated_entry_no_longer_counts_against_a_new_base(tmp_path):
+    kit, troot, base, head, entry = migration_world(tmp_path)
+    fixloop.write_ledger([entry])
+    assert fixloop.kind_used("K1", "n" * 40, "gates") == 1  # legacy: counts against every base
+    fixloop.migrate_legacy_bases(kit, trusted_root=troot)
+    assert fixloop.kind_used("K1", "n" * 40, "gates") == 0  # a rerun on a newer base has its budget
+    assert fixloop.kind_used("K1", base, "gates") == 1  # the original attempt still counts
