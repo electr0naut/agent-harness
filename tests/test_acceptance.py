@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from harness import HarnessError, acceptance, trusted
+from harness import HarnessError, acceptance, score, trusted
 
 PY = sys.executable
 CFG = {
@@ -22,7 +22,15 @@ def g(repo, *a):
 
 
 @pytest.fixture
-def world(tmp_path):
+def world(tmp_path, monkeypatch):
+    # these tests are about the history rules: the scoring itself is stubbed with a host command
+    # (D20's isolated scoring has its own tests)
+    kit_dir = tmp_path / "kit"
+    monkeypatch.setattr(
+        acceptance.isolated,
+        "score",
+        lambda cfg, repo, hidden, root=None: score.score(cfg, repo, hidden, kit_dir, root),
+    )
     repo = tmp_path / "r"
     repo.mkdir()
     g(repo, "init", "-q", "-b", "main")

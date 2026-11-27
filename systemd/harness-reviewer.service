@@ -1,5 +1,6 @@
 [Unit]
 Description=Harness host reviewer runner (one pass)
+OnFailure=harness-reviewer-alert.service
 
 [Service]
 Type=oneshot

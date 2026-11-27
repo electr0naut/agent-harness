@@ -213,3 +213,29 @@ reading_copies = [
     "/opt/data/.hermes/profiles/implementer/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
     "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
 ]
+
+# D20: the runner finishes tickets itself. The loader puts an unassigned `accept <KEY>` card after
+# each ticket's scribe; whatever follows waits on it, and only the runner completes it, after the
+# hidden suite has run (src/harness/pipeline.py).
+[pipeline]
+enabled = true
+
+# Where each repository's evidence and block reports go. Published as commits built in a host-only
+# bare repository (nothing is checked out) plus one pull-request comment. A failure never holds
+# anything; it is retried, and alerted after three tries.
+[evidence.fix-lens]
+remote = "https://github.com/electr0naut/product-design.git"
+branch = "claude/amazing-gauss-xk4abw"
+folder = "docs/agent-harness/fix-lens/runs"
+pr = 47
+pr_repo = "electr0naut/product-design"
+
+[state]
+publish_repo = "fix-lens" # whose [evidence] remote and branch STATE.md goes to
+path = "docs/agent-harness/STATE.md"
+docs = "docs/agent-harness"
+profiles = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
+
+# The alert when the runner's service fails (OnFailure=), sent with `hermes send`.
+[alerts]
+target = "telegram" # the Telegram home channel

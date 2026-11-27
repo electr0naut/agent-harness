@@ -46,18 +46,34 @@ def write_local_config(mounts: list[str], path: Path) -> None:
 
 def unit_text(dest: Path) -> str:
     return (
-        "[Unit]\nDescription=Harness host reviewer runner (one pass)\n\n[Service]\nType=oneshot\n"
+        "[Unit]\nDescription=Harness host reviewer runner (one pass)\n"
+        "OnFailure=harness-reviewer-alert.service\n\n[Service]\nType=oneshot\n"
         "Environment=PATH=/home/ubay/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
         f"Environment=PYTHONPATH={dest}/src\nWorkingDirectory={dest}\n"
         f"ExecStart={dest}/.venv/bin/python -P -m harness.reviewer\nTimeoutStartSec=3600\n"
     )
 
 
+def alert_unit_text(dest: Path) -> str:
+    """D20: what `OnFailure=` starts; host-only code, so a worker cannot mute it."""
+    return (
+        "[Unit]\nDescription=Harness alert: the host runner failed\n\n[Service]\nType=oneshot\n"
+        "Environment=PATH=/home/ubay/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
+        f"Environment=PYTHONPATH={dest}/src\nWorkingDirectory={dest}\n"
+        f"ExecStart={dest}/.venv/bin/python -P -m harness.alert runner\nTimeoutStartSec=180\n"
+    )
+
+
 def install_unit(dest: Path, runner: Run = run) -> None:
-    unit = Path.home() / ".config" / "systemd" / "user" / "harness-reviewer.service"
-    if unit.exists():
-        shutil.copyfile(unit, unit.with_suffix(".service.bak"))
-    unit.write_text(unit_text(dest))
+    folder = Path.home() / ".config" / "systemd" / "user"
+    for name, text in (
+        ("harness-reviewer.service", unit_text(dest)),
+        ("harness-reviewer-alert.service", alert_unit_text(dest)),
+    ):
+        unit = folder / name
+        if unit.exists():
+            shutil.copyfile(unit, unit.with_suffix(".service.bak"))
+        unit.write_text(text)
     runner(["systemctl", "--user", "daemon-reload"], None)
 
 

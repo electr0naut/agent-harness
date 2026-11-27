@@ -26,16 +26,21 @@ from pathlib import Path
 
 from . import (
     HarnessError,
+    alert,
     copies,
     decisions,
     fixloop,
     hostkit,
     keys,
+    pipeline,
+    publish,
     queue,
+    records,
     repos,
     risk,
     runner_status,
     specs,
+    statefile,
     trusted,
 )
 from .gates import GIT_SAFE, deps_dir, id_substitutions, run_cmd, worktree
@@ -518,6 +523,15 @@ def advance_main(
 ) -> None:
     """Approve `harness/<KEY>`: move the host-only trusted `main`, then mirror it into the work repo."""  # noqa: E501
     trusted.approve(repo, work_dir, key, base, trusted_root)
+
+
+def keep_record(runner, key: str, kind: str, data: dict) -> None:
+    """D20: the host's own copy of what it decided on, for evidence. A failure here never changes
+    the decision: the card goes on as it would have."""
+    try:
+        records.save(key, kind, data, runner.trusted_root)
+    except (HarnessError, OSError, TypeError, ValueError) as exc:
+        print(f"could not keep the {kind} record of {key}: {exc}", file=sys.stderr)
 
 
 def _attempts_path(kit: Path) -> Path:
@@ -1011,6 +1025,7 @@ class Runner:
             self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
             return f"failed {cid}"
         stop.set()
+        keep_record(self, key, "review", report)
         seen = attempts(self.kit)
         seen.pop(cid, None)  # a finished review is not a failed attempt
         save_attempts(self.kit, seen)
@@ -1034,6 +1049,8 @@ class Runner:
         try:
             if self.head.startswith("harness/"):  # only pipeline branches may move main
                 advance_main(self.repo, key, self.base, self.kit / "work", self.trusted_root)
+                approved = {"base": self.base, "head": self.sha}
+                keep_record(self, key, "approval", approved)
         except HarnessError as exc:
             self.kanban(
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]
@@ -1141,8 +1158,9 @@ def make_claude(cfg: dict) -> Claude:
     return call
 
 
-def apply_decisions(cfg: dict) -> None:
-    """D15: apply the reviewer's decision files. Never lets a problem here stop the pass."""
+def apply_decisions(cfg: dict) -> list[str]:
+    """D15: apply the reviewer's decision files. Never lets a problem here stop the pass. Returns
+    one line per decision applied or rejected (for the state file)."""
 
     def clear_attempt(cid: str) -> None:
         seen = attempts(KIT)
@@ -1152,17 +1170,60 @@ def apply_decisions(cfg: dict) -> None:
     try:
         s = decisions.settings(cfg)
         if s is None:
-            return
+            return []
         applier = decisions.Applier(hermes_kanban, KIT, s, clear_attempt, cfg=cfg)
-        decisions.run_pass(applier, decisions.gh_poster(s))
+        return [line for _, line in decisions.run_pass(applier, decisions.gh_poster(s))]
     except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"decisions skipped: {exc}", file=sys.stderr)
+        return []
+
+
+_PASS_ERRORS = (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError)
+
+
+def pipeline_context(cfg: dict) -> pipeline.Context:
+    def send(text: str) -> None:
+        alert.configured_send(cfg)(alert.redact(text))
+
+    return pipeline.Context(
+        cfg, hermes_kanban, KIT, CODE_ROOT, send, log=lambda t: print(t, flush=True)
+    )
+
+
+def finish_tickets(ctx: pipeline.Context) -> str | None:
+    """D20: acceptance, hold or gate, evidence. A failure keeps the gates closed and fails the pass
+    (so the alert fires), but never stops the gate and review work."""
+    try:
+        pipeline.finish_pass(ctx)
+    except _PASS_ERRORS as exc:
+        print(f"pipeline finish failed: {exc}", file=sys.stderr)
+        return f"pipeline finish failed: {exc}"
+    return None
+
+
+def report_pass(ctx: pipeline.Context) -> None:
+    """D20: block reports, the state file, then whatever waits to be published. Reports only:
+    nothing here holds or fails the pipeline."""
+    for step in (
+        lambda: pipeline.block_pass(ctx),
+        lambda: statefile.update(ctx, pipeline.board(ctx.kanban), ctx.events),
+    ):
+        try:
+            step()
+        except _PASS_ERRORS as exc:
+            print(f"report step skipped: {exc}", file=sys.stderr)
+    publish.process(ctx.root, alert=ctx.alert)
 
 
 def main(argv: list[str] | None = None) -> int:
     """One pass. Its outcome is recorded for the stall alert (a skipped pass records nothing)."""
     code, why = _pass(argv)
     if why != "skipped":
+        if code == 0:
+            try:
+                alert.runner_recovered()  # a good pass re-arms the alert
+            except OSError as exc:
+                print(f"could not re-arm the alert: {exc}", file=sys.stderr)
         try:
             runner_status.record(KIT / "work", code == 0, why)
         except OSError as exc:  # a report only: never let it change the pass's result
@@ -1189,6 +1250,7 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
     except OSError:
         print("another reviewer pass is running")
         return 0, "skipped"
+    ctx, failed = None, None
     try:
         cfg = tomllib.loads(Path(args.config).read_text())
         cfg.setdefault("host", {}).update(local.get("host", {}))
@@ -1197,7 +1259,12 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
                 print(line)
         except (HarnessError, OSError, ValueError, KeyError) as exc:
             print(f"queue relink skipped: {exc}", file=sys.stderr)
-        apply_decisions(cfg)  # D15: before the review, so a decision acts on this same pass
+        applied = apply_decisions(cfg)  # D15: before the review, to act on this same pass
+        if cfg.get("pipeline", {}).get("enabled", False):
+            ctx = pipeline_context(cfg)
+            ctx.events += [f"decision {x}" for x in applied if x.startswith("applied ")]
+            # D20: first, so a finished ticket's gate opens before any more work is done
+            failed = finish_tickets(ctx)
         from .gatekeeper import main_pass  # late import: gatekeeper builds on this module
 
         out = main_pass(
@@ -1212,8 +1279,15 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
         )
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
+        if ctx is not None:
+            report_pass(ctx)  # blocks and publishing go on when the gate or review work fails
         return 2, f"error: {exc}"
     print(out)
+    if ctx is not None:
+        failed = finish_tickets(ctx) or failed  # a review may just have ended a ticket
+        report_pass(ctx)
+    if failed:
+        return 2, failed
     return 0, ""
 
 

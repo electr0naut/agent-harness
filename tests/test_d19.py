@@ -130,7 +130,7 @@ def scored(monkeypatch, rows):
         lambda cfg: {"hidden_glob": "*.test.js", "sep": " > ", "count_regex": r"^test\("},
     )
     monkeypatch.setattr(
-        acceptance.score, "score", lambda *a, **k: ("a" * 40, rows, {"acc-a.test.js"})
+        acceptance.isolated, "score", lambda *a, **k: ("a" * 40, rows, {"acc-a.test.js"})
     )
 
 

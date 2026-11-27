@@ -67,6 +67,13 @@ def score_settings(cfg: dict) -> dict:
 
 def score(cfg: dict, work_repo: Path, hidden: Path, kit: Path = KIT, root: Path | None = None):
     st = score_settings(cfg)
+    # D20: this scorer checks out under work/, which workers can read. It is for the public eval
+    # folders only; anything in the host-only state folder goes through `harness.isolated`.
+    private = trusted.TRUSTED_ROOT.parent.resolve()
+    if private in hidden.resolve().parents:
+        raise HarnessError(
+            f"{hidden} is host-only: it is never copied under work/. Use harness.acceptance."
+        )
     tr = trusted.trusted_repo(work_repo, root)
     sha = trusted.trusted_main(tr)
     template = st["cmd"] or cfg.get("review", {}).get("prove_cmd")

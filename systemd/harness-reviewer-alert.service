@@ -1,0 +1,11 @@
+[Unit]
+Description=Harness alert: the host runner failed
+
+[Service]
+Type=oneshot
+Environment=PATH=/home/ubay/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Host-only code, like the runner: a container worker cannot mute this.
+Environment=PYTHONPATH=%h/.local/share/agent-harness/kit/src
+WorkingDirectory=%h/.local/share/agent-harness/kit
+ExecStart=%h/.local/share/agent-harness/kit/.venv/bin/python -P -m harness.alert runner
+TimeoutStartSec=180

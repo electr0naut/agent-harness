@@ -22,9 +22,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import HarnessError, acceptance, copies, fixloop, keys, trusted
+from . import HarnessError, acceptance, copies, fixloop, keys, pipeline, trusted
 from .gates import GIT_SAFE
 from .loader import create_card
+from .loader_gate import gate_title, hold_title
 
 Kanban = Callable[[list[str]], str]
 Poster = Callable[[str], None]
@@ -189,11 +190,6 @@ def _one(cards: list[dict], title: str) -> dict | None:
     return mine[0] if mine else None
 
 
-def hold_title(key: str) -> str:
-    # not "<KEY> · ...": it must never be mistaken for one of the ticket's stage cards
-    return f"hold before {key}"
-
-
 class Applier:
     def __init__(
         self,
@@ -292,13 +288,30 @@ class Applier:
         return f"hold {hid} placed before {d['key']} triage"
 
     def _release(self, d: dict) -> str:
-        card = _one(_cards(self.kanban), hold_title(d["key"]))
+        cards = _cards(self.kanban)
+        card = _one(cards, hold_title(d["key"]))
+        if card is None or card["status"] == "done":
+            held = self._release_gate(d, cards)
+            if held:
+                return held
         if card is None:
             raise HarnessError(f"{d['key']} has no hold card")
         if card["status"] == "done":
             raise HarnessError(f"the hold {card['id']} before {d['key']} is already released")
         self.kanban(["complete", card["id"], "--summary", f"released by {d['id']}"])
         return f"released hold {card['id']} before {d['key']}"
+
+    def _release_gate(self, d: dict, cards: list[dict]) -> str | None:
+        """D20: after a hidden regression the ticket's own gate is the hold. Only a gate the runner
+        is holding can be released; one still waiting for its acceptance run cannot."""
+        entry = pipeline.held_entry(d["key"], self.root)
+        if entry is None:
+            return None
+        gate = next((c for c in cards if c.get("id") == entry["gate"]), None)
+        if gate is None or gate["status"] == "done":
+            return None
+        self.kanban(["complete", gate["id"], "--summary", f"released by {d['id']}"])
+        return f"released {gate_title(d['key'])} ({gate['id']}), held after a hidden regression"
 
 
 def _safe(text: str) -> str:

@@ -17,12 +17,17 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import HarnessError, keys, queue, repos, risk, specs, trusted
+from . import HarnessError, hostkit, keys, pipeline, queue, repos, risk, specs, trusted
+from .loader_gate import gate_title
 
 STAGES = ["triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"]
 KIT = Path("/srv/lab/agent-harness")
 SCHEMAS = KIT / "schemas"
 Kanban = Callable[[list[str]], str]
+GATE_CARD = """Acceptance gate for {key}.
+The host runner completes this card after the hidden suite has run.
+Nobody works it, and nobody else completes it.
+"""
 
 
 @dataclass
@@ -201,12 +206,18 @@ def load(
     notify_chat: str | None = None,
     trusted_root: Path | None = None,
     hold: str | None = None,
+    gate: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}.
 
     `hold` creates one unassigned card that the first ticket's triage waits for (nobody works an
     unassigned card): the tickets are on the board but nothing starts until that card is completed.
     The id comes back under `"_hold"`.
+
+    `gate` (D20, `[pipeline] enabled`) puts an unassigned `accept <KEY>` card after each ticket's
+    scribe. Whatever follows a ticket waits on that card, which only the runner completes, after the
+    hidden suite has run. The first ticket of a load also waits on the last open gate of the
+    repository, so a new load never starts beside an unfinished ticket.
     """
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
@@ -223,6 +234,9 @@ def load(
         (cdir / "hold.md").write_text(f"Hold: {hold}\nComplete this card to let the queue start.\n")
         prev_scribe = create_card(kanban, f"HOLD: {hold}", cdir / "hold.md", f"hold:{hold}")
         cards["_hold"] = {"hold": prev_scribe}
+    before: str | None = None  # an earlier load's open gate, for this load's first ticket
+    if gate and not dry_run:
+        before = pipeline.open_gate(repo.name, pipeline.board(kanban), trusted_root)
     for t in order(tickets, allow_external=True):  # a blocker may already be on the board
         tdir = cdir / t.key
         ids: dict[str, str] = {}
@@ -245,8 +259,9 @@ def load(
             parents = [prev]
             if stage == "triage":
                 parents += [dep_scribe(kanban, cards, d) for d in t.blocked_by]
-                if prev_scribe and prev_scribe not in parents:
-                    parents.append(prev_scribe)
+                for wait in (prev_scribe, before):
+                    if wait and wait not in parents:
+                        parents.append(wait)
             ids[stage] = create_card(
                 kanban,
                 f"{t.key} · {stage}",
@@ -259,18 +274,35 @@ def load(
             prev = ids[stage]
             if notify_chat:  # Hermes's own notifier: passive message, no model call, no wake
                 kanban(notify_args(ids[stage], notify_chat))
+        if gate:
+            (tdir / "accept.md").write_text(GATE_CARD.format(key=t.key))
+            ids["accept"] = create_card(
+                kanban,
+                gate_title(t.key),
+                tdir / "accept.md",
+                f"{t.key}:accept",
+                parents=[ids["scribe"]],
+            )
+            pipeline.register(t.key, repo.name, ids, trusted_root)  # host-only
         cards[t.key] = ids
-        prev_scribe = ids["scribe"]
+        before = None
+        prev_scribe = ids["accept"] if gate else ids["scribe"]
     return cards
 
 
 def dep_scribe(kanban: Kanban, cards: dict[str, dict[str, str]], key: str) -> str:
-    """The scribe card of a blocker: from this load, or already on the board (a partial reload)."""
+    """The card that ends a blocker: its acceptance gate, or its scribe for a ticket loaded before
+    gates existed. From this load, or already on the board (a partial reload)."""
     if key in cards:
-        return cards[key]["scribe"]
-    for c in json.loads(kanban(["list", "--json"])):
-        if c["title"] == f"{key} · scribe" and c["status"] != "archived":
-            return c["id"]
+        return cards[key].get("accept") or cards[key]["scribe"]
+    live = {
+        c["title"]: c["id"]
+        for c in json.loads(kanban(["list", "--json"]))
+        if c["status"] != "archived"
+    }
+    for title in (gate_title(key), f"{key} · scribe"):
+        if title in live:
+            return live[title]
     raise HarnessError(f"blocker {key} has no scribe card on the board; load it first")
 
 
@@ -322,9 +354,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         tickets = [parse_ticket(Path(p)) for p in args.tickets]
         chat = telegram_home_chat() if args.notify_telegram and not args.dry_run else None
+        host = tomllib.loads((hostkit.code_root() / "harness.host.toml").read_text())
         cards = load(
             tickets, hermes_kanban, Path(args.repo), dry_run=args.dry_run, notify_chat=chat,
-            hold=args.hold,
+            hold=args.hold, gate=bool(host.get("pipeline", {}).get("enabled", False)),
         )  # fmt: skip
     except (HarnessError, OSError) as exc:
         print(f"harness.loader error: {exc}", file=sys.stderr)

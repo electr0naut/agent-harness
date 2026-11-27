@@ -20,7 +20,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from . import HarnessError, copies, hostkit, repos, score
+from . import HarnessError, copies, hostkit, isolated, repos, score
 from .gates import split_id
 
 KIT = Path("/srv/lab/agent-harness")
@@ -87,7 +87,8 @@ def run(
     files = sorted(hidden.glob(st["hidden_glob"]))
     if not files:
         raise HarnessError(f"no hidden test files ({st['hidden_glob']}) in {hidden}")
-    sha, rows, names = score.score(cfg, repo, hidden, kit, root)
+    # D20: never under work/: a separate no-network container, from a host-only folder
+    sha, rows, names = isolated.score(cfg, repo, hidden, root)
 
     def file_of(tid: str) -> str:
         return Path(split_id(tid, st["sep"])[0]).name
@@ -121,6 +122,7 @@ def run(
         "newly_passing": sorted(now_pass - before),
         "regressions": regressions,
         "retired": retired,
+        "failing": sorted([t, s] for t, s in status.items() if s != "pass"),
     }
     prev["passed"] = sorted(before | now_pass)  # "ever passed": a regression stays flagged
     prev["runs"].append({"ticket": ticket, "main": sha, "passed": len(now_pass)})
@@ -150,6 +152,10 @@ def markdown(summary: dict) -> str:
         out.append(
             "Retired on purpose (not counted): " + ", ".join(f"`{r}`" for r in summary["retired"])
         )
+        out.append("")
+    if "failing" in summary:
+        out.append("Failing hidden tests, by name:")
+        out.extend([f"- `{t}` ({s})" for t, s in summary["failing"]] or ["- none"])
         out.append("")
     out.append(
         f"Newly passing: {len(summary['newly_passing'])}. "

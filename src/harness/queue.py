@@ -13,6 +13,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 
+from .loader_gate import gate_title
 from .trusted import TRUSTED_ROOT
 
 Kanban = Callable[[list[str]], str]
@@ -42,7 +43,8 @@ def relink_bounced(kanban: Kanban, root: Path | None = None) -> list[str]:
     log: list[str] = []
     for i, t in enumerate(queue[:-1]):
         tri = cards.get(f"{t['key']} · triage")
-        scribe = cards.get(f"{t['key']} · scribe")
+        # what the next ticket waits on: the acceptance gate (D20), else the scribe
+        scribe = cards.get(gate_title(t["key"])) or cards.get(f"{t['key']} · scribe")
         nxt = queue[i + 1]
         ntri = cards.get(f"{nxt['key']} · triage")
         if not (tri and scribe and ntri) or tri["status"] != "blocked" or ntri["status"] != "todo":
@@ -55,15 +57,21 @@ def relink_bounced(kanban: Kanban, root: Path | None = None) -> list[str]:
         kanban(["unlink", scribe["id"], ntri["id"]])
         pred = next(
             (
-                cards[f"{q['key']} · scribe"]
+                cards.get(gate_title(q["key"])) or cards.get(f"{q['key']} · scribe")
                 for q in reversed(queue[:i])
-                if f"{q['key']} · scribe" in cards
+                if gate_title(q["key"]) in cards or f"{q['key']} · scribe" in cards
             ),
             None,
         )
         note = f"{t['key']} bounced at triage: {nxt['key']} no longer waits for {t['key']}"
         if pred and pred["id"] not in parents:
             kanban(["link", pred["id"], ntri["id"]])
-            note += f", waits for the {pred['title'].split(' ')[0]} scribe instead"
+            title = pred["title"]
+            what = (
+                f"the gate '{title}'"
+                if title.startswith("accept ")
+                else f"the {title.split(' ')[0]} scribe"
+            )
+            note += f", waits for {what} instead"
         log.append(note)
     return log

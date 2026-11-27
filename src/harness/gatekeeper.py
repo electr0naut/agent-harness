@@ -19,6 +19,7 @@ from .reviewer import (
     RunFileError,
     Runner,
     attempts,
+    keep_record,
     pick_card,
     read_run_files,
     save_attempts,
@@ -107,6 +108,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
         except ValueError:
             report = None
         if report is not None:
+            keep_record(runner, key, "gates", report)
             if code == 0:
                 try:
                     touched = fixloop.fix_pass_test_violations(runner, key, base, runner.sha)

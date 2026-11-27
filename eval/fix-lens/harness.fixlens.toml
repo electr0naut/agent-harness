@@ -42,6 +42,9 @@ prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/
 proof_failure_types = ["AssertionError"]
 
 [score]
+# D20: how the hidden suite runs, in its own no-network container (never under work/). `{xml}` is
+# the report; the words are the entrypoint and its arguments.
+isolated_cmd = ["node", "node_modules/vitest/vitest.mjs", "run", "--reporter=junit", "--outputFile={xml}"]
 junit_style = "file"
 hidden_glob = "*.test.js"
 tests_dir = "test"
