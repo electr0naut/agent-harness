@@ -165,7 +165,15 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def _blob(bare: Path, commit: str, path: str) -> bytes:
+def is_ancestor(bare: Path, commit: str, ref: str) -> bool:
+    """True when `commit` is in the fetched mirror and `ref` descends from it."""
+    return (
+        _git(bare, "cat-file", "-e", f"{commit}^{{commit}}").returncode == 0
+        and _git(bare, "merge-base", "--is-ancestor", commit, ref).returncode == 0
+    )
+
+
+def blob(bare: Path, commit: str, path: str) -> bytes:
     """The bytes of the regular file `path` at `commit`. Nothing is checked out."""
     entry = _git(bare, "ls-tree", "-z", commit, "--", f":(literal){path}").stdout
     if not entry.startswith(b"100644 blob "):
@@ -186,7 +194,7 @@ def _hidden_files(bare: Path, commit: str, t: Table) -> dict[str, bytes]:
     mine = sorted(n for n in names if fnmatch.fnmatchcase(n, t.hidden_glob))
     if not mine:
         raise CopyError(f"no hidden test file ({t.hidden_glob}) in {t.hidden} at {commit[:12]}")
-    return {n: _blob(bare, commit, f"{t.hidden}/{n}") for n in mine}
+    return {n: blob(bare, commit, f"{t.hidden}/{n}") for n in mine}
 
 
 def docker_writer(container: str) -> ReadingWriter:
@@ -228,7 +236,7 @@ def refresh(
         raise CopyError(f"commit {commit[:12]} is not in the fetched branch")
     if _git(bare, "merge-base", "--is-ancestor", commit, ref).returncode != 0:
         raise CopyError(f"commit {commit[:12]} is not an ancestor of the branch head")
-    design = _blob(bare, commit, t.design)
+    design = blob(bare, commit, t.design)
     if not design.strip():
         raise CopyError(f"{t.design} is empty at {commit[:12]}")
     hidden = _hidden_files(bare, commit, t)

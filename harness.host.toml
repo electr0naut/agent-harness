@@ -214,6 +214,10 @@ reading_copies = [
     "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
 ]
 
+# D25: where a repository's ticket files are on the [decisions] branch, for `load_tickets`.
+[tickets.fix-lens]
+dir = "docs/agent-harness/fix-lens/tickets"
+
 # D24: ticket -> the hidden test files that must pass in full once it has landed, from
 # fix-lens/acceptance/README.md. If one does not, the gate stays shut as for a regression, until a
 # `release` decision. A ticket that is not listed is judged for regressions only. A listed file

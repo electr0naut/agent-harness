@@ -118,7 +118,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
                 if touched:  # deleting the failing test is the cheapest way to go green
                     runner.kanban(
                         ["block", cid, "--kind", "needs_input",
-                         f"{key}: the fix pass edited or deleted tests that exist on base "
+                         f"{key}: {fixloop.BASE_TESTS_BLOCK} "
                          f"({', '.join(touched)}); a person must decide"]
                     )  # fmt: skip
                     return f"blocked {cid}"

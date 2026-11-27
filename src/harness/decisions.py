@@ -22,9 +22,19 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import HarnessError, acceptance, copies, fixloop, keys, pipeline, trusted
+from . import (
+    HarnessError,
+    acceptance,
+    copies,
+    fixloop,
+    isolated,
+    keys,
+    loader,
+    pipeline,
+    rerun,
+    trusted,
+)
 from .gates import GIT_SAFE
-from .loader import create_card
 from .loader_gate import gate_title, hold_title
 
 Kanban = Callable[[list[str]], str]
@@ -43,8 +53,12 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     "release": (),
     "retire_hidden": ("tests",),
     "refresh_copies": ("commit",),
+    "load_tickets": ("tickets", "commit"),  # D25
+    "rerun_mutation": (),  # D25
 }
-LISTS = ("files", "tests")  # the fields that are lists of strings
+LISTS = ("files", "tests", "tickets")  # the fields that are lists of strings
+MAX_LINE = 400
+LONG_LINE = {"load_tickets": 3000}  # its result names cards for every ticket
 
 
 @dataclass
@@ -200,10 +214,12 @@ class Applier:
         root: Path | None = None,
         cfg: dict | None = None,
         reading_writer: copies.ReadingWriter | None = None,
+        docker: rerun.Docker | None = None,
     ):
         self.kanban, self.kit, self.s, self.root = kanban, kit, s, root
         self.clear_attempt = clear_attempt
         self.cfg, self.reading_writer = cfg or {}, reading_writer
+        self.docker = docker or isolated.docker_run
         self.bare: Path | None = None  # the fetched mirror of the review branch, set by run_pass
 
     def _base(self) -> str:
@@ -247,6 +263,96 @@ class Applier:
             f"sha256 {out['design_sha256'][:12]}, {out['hidden_files']} hidden test files"
         )
 
+    # --- D25: loading tickets and rerunning mutation ---
+
+    def _ticket_folder(self) -> str:
+        t = self.cfg.get("tickets", {}).get(self.s.work_repo, {})
+        folder = str(t.get("dir", "")).strip("/")
+        if not folder or ".." in folder.split("/"):
+            raise HarnessError(f"no [tickets.{self.s.work_repo}] dir in the reviewed config")
+        return folder
+
+    def _read_tickets(self, d: dict) -> list:
+        """Every ticket file of the decision, from that commit of the published branch. All the
+        refusals happen here, before a single card is made."""
+        wanted, commit = d["tickets"], d["commit"]
+        for k in wanted:
+            keys.check_key(k, "ticket key")
+        if len(set(wanted)) != len(wanted):
+            raise HarnessError("a ticket is listed twice")
+        if copies.is_ancestor(self.bare, commit, REF) is not True:
+            raise HarnessError(f"commit {commit[:12]} is not on the published branch")
+        loaded = {e["key"] for e in pipeline.read_registry(self.root) if not e["dropped"]}
+        titles = {str(c.get("title", "")) for c in _cards(self.kanban)}
+        again = [k for k in wanted if k in loaded or f"{k} · triage" in titles]
+        if again:
+            raise HarnessError(f"already loaded, so nothing was loaded: {', '.join(again)}")
+        folder, out = self._ticket_folder(), []
+        for k in wanted:
+            raw = copies.blob(self.bare, commit, f"{folder}/{k}.md")
+            ticket = loader.parse_ticket_text(raw.decode("utf-8"), f"{k}.md at {commit[:12]}")
+            if ticket.key != k:
+                raise HarnessError(f"{k}.md holds the ticket {ticket.key}")
+            for dep in ticket.blocked_by:
+                if dep in wanted[: len(out)]:
+                    continue
+                if dep in wanted:
+                    raise HarnessError(f"{k} is listed before {dep}, which blocks it")
+                # on the board: what the loader itself would wait on
+                if not {gate_title(dep), f"{dep} · scribe"} & titles:
+                    raise HarnessError(
+                        f"{k} is blocked_by {dep}, which is neither loaded nor in the list"
+                    )
+            out.append(ticket)
+        return out
+
+    def _load_tickets(self, d: dict) -> str:
+        tickets = self._read_tickets(d)
+        repo = self.kit / "work" / self.s.work_repo
+        before = len(pipeline.read_registry(self.root))
+        try:
+            cards = loader.load(
+                tickets, self.kanban, repo, self.kit, trusted_root=self.root,
+                gate=bool(self.cfg.get("pipeline", {}).get("enabled", False)), as_given=True,
+            )  # fmt: skip
+        except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            done = [e["key"] for e in pipeline.read_registry(self.root)[before:]]
+            raise HarnessError(
+                f"THE LOAD FAILED PART-WAY: loaded in full: {', '.join(done) or 'none'}; cards of "
+                f"another ticket may be on the board, check it. Cause: {exc}"
+            ) from exc
+        names = {c["id"]: str(c.get("title", "")).split(": ")[0] for c in _cards(self.kanban)}
+        out = []
+        for t in tickets:
+            ids = cards[t.key]
+            parents = json.loads(self.kanban(["show", ids["triage"], "--json"])).get("parents", [])
+            waits = sorted(
+                names.get(p, p)
+                for p in parents
+                if names.get(p, p) != t.key  # not its own card
+            )
+            gate = f", gate {ids['accept']}" if "accept" in ids else ""
+            out.append(
+                f"{t.key}: triage {ids['triage']}{gate}, triage waits on "
+                f"{', '.join(waits) or 'nothing'}"
+            )
+        return f"loaded {len(tickets)} ticket(s) from {d['commit'][:12]}. " + ". ".join(out)
+
+    def _rerun_mutation(self, d: dict) -> str:
+        """Refused (not retried) while a card of the repository runs: `rerun` checks that."""
+        args = rerun.request(d["key"], self.kit, self.root)
+        out = rerun.rerun(args, self.docker, self.kanban)
+        m = out["mutation"]
+        if m.get("error"):
+            counts = f"the mutation run errored: {m['error']}"
+        else:
+            counts = m.get("summary") or m.get("skipped") or "no counts"
+        raw = Path(out["raw_report"]).name if out["raw_report"] else "none"
+        return (
+            f"mutation rerun of {d['key']} on {out['base'][:12]}..{out['head'][:12]}: {counts}. "
+            f"Raw report in the host records: {raw}"
+        )
+
     def _unblock_once(self, d: dict) -> str:
         card = next((c for c in _cards(self.kanban) if c.get("id") == d["card"]), None)
         if card is None:
@@ -283,7 +389,9 @@ class Applier:
         folder.mkdir(parents=True, exist_ok=True)
         body = folder / "hold.md"
         body.write_text(f"Hold before {d['key']} ({d['id']}). Nobody works this card.\n")
-        hid = create_card(self.kanban, hold_title(d["key"]), body, f"{d['key']}:hold:{d['id']}")
+        hid = loader.create_card(
+            self.kanban, hold_title(d["key"]), body, f"{d['key']}:hold:{d['id']}"
+        )
         self.kanban(["link", hid, triage["id"]])
         return f"hold {hid} placed before {d['key']} triage"
 
@@ -317,9 +425,9 @@ class Applier:
         return f"released {gate_title(d['key'])} ({gate['id']}), held {held}"
 
 
-def _safe(text: str) -> str:
+def _safe(text: str, limit: int = MAX_LINE) -> str:
     """One line, with nothing that would notify a GitHub user."""
-    return re.sub(r"\s+", " ", text).replace("@", "(at)").replace("`", "'")[:400]
+    return re.sub(r"\s+", " ", text).replace("@", "(at)").replace("`", "'")[:limit]
 
 
 def run_pass(
@@ -338,8 +446,9 @@ def run_pass(
                 raise HarnessError(f"file is larger than {MAX_BYTES} bytes")
             decision = parse(_git(bare, "show", f"{REF}:{path}"), did)
         except HarnessError as exc:
-            status, text = "rejected", str(exc)
+            status, text, limit = "rejected", str(exc), MAX_LINE
         else:
+            limit = LONG_LINE.get(decision["action"], MAX_LINE)
             why = applier.deferred(decision)
             if why:  # later ids wait too: decisions are applied in order
                 log(f"decision deferred {did}: {why}; it and any later one wait")
@@ -349,11 +458,11 @@ def run_pass(
             write_state(state, root)
             try:
                 status, text = "applied", applier.apply(decision)
-            except (HarnessError, OSError, ValueError, KeyError) as exc:
+            except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 status, text = "rejected", str(exc)
         state[did] = {"status": status, "result": text, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
         write_state(state, root)
-        line = f"{status} {did}: {_safe(text)}"
+        line = f"{status} {did}: {_safe(text, limit)}"
         log(f"decision {line}")
         done.append((did, line))
         try:

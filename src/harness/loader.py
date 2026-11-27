@@ -42,7 +42,11 @@ class Ticket:
 
 
 def parse_ticket(path: Path) -> Ticket:
-    text = path.read_text()
+    return parse_ticket_text(path.read_text(), str(path))
+
+
+def parse_ticket_text(text: str, path: str) -> Ticket:
+    """`path` only names the source in an error."""
     m = re.match(r"\A\+\+\+\n(.*?)\n\+\+\+\n(.*)\Z", text, re.S)
     if not m:
         raise HarnessError(f"{path}: missing +++ front matter")
@@ -207,12 +211,16 @@ def load(
     trusted_root: Path | None = None,
     hold: str | None = None,
     gate: bool = False,
+    as_given: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}.
 
     `hold` creates one unassigned card that the first ticket's triage waits for (nobody works an
     unassigned card): the tickets are on the board but nothing starts until that card is completed.
     The id comes back under `"_hold"`.
+
+    `as_given` (D25) loads the tickets in the order of the list instead of sorting them by rank. The
+    caller has checked that no ticket comes before one it is blocked by.
 
     `gate` (D20, `[pipeline] enabled`) puts an unassigned `accept <KEY>` card after each ticket's
     scribe. Whatever follows a ticket waits on that card, which only the runner completes, after the
@@ -221,11 +229,15 @@ def load(
     """
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
+
+    def sequence() -> list[Ticket]:
+        return list(tickets) if as_given else order(tickets, allow_external=True)
+
     if not dry_run:  # the trusted main lives on the host; the work repo's main is reset to it
         trusted.init_or_sync(repo, kit / "work", trusted_root)
         link_deps(repo, repo_config(kit, repo))
     if not dry_run:
-        queue.write_queue(order(tickets, allow_external=True), trusted_root)
+        queue.write_queue(sequence(), trusted_root)
         risk.record_labels(tickets, trusted_root)  # host-only: the review's tier reads them
         specs.record_tickets(tickets, trusted_root)  # host-only: the spec pass reads them
     prev_scribe: str | None = None  # tickets run one at a time: each waits for the previous scribe
@@ -237,7 +249,7 @@ def load(
     before: str | None = None  # an earlier load's open gate, for this load's first ticket
     if gate and not dry_run:
         before = pipeline.open_gate(repo.name, pipeline.board(kanban), trusted_root)
-    for t in order(tickets, allow_external=True):  # a blocker may already be on the board
+    for t in sequence():  # a blocker may already be on the board
         tdir = cdir / t.key
         ids: dict[str, str] = {}
         if dry_run:

@@ -165,6 +165,10 @@ def load_proofs(entry: dict, root: Path | None = None) -> list[dict]:
     return found
 
 
+# the gatekeeper's block reason, and what the block report looks for to add its evidence (D25)
+BASE_TESTS_BLOCK = "the fix pass edited or deleted tests that exist on base"
+
+
 def base_tests_changed(
     tr: Path, base: str, first_head: str, head: str, globs: list[str]
 ) -> list[str]:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
+from pathlib import Path
 
 from . import HarnessError, acceptance, publish, records, trusted
 from .gates import GIT_SAFE
@@ -234,6 +236,95 @@ def queue_ticket(ctx, entry: dict) -> None:
     )  # fmt: skip
 
 
+DIFF_LINES = 400  # a longer diff is cut, and the report says how much is left out
+
+
+def _fenced(text: str, lang: str = "diff") -> str:
+    """A code block that the text cannot close: its fence is longer than any run of backticks in
+    it. A text over `DIFF_LINES` lines is cut, with the count."""
+    lines = text.rstrip("\n").split("\n") if text.strip() else ["(empty)"]
+    cut = len(lines) - DIFF_LINES
+    shown = "\n".join(lines[:DIFF_LINES])
+    fence = "`" * max(3, 1 + max((len(m) for m in re.findall("`+", shown)), default=0))
+    note = (
+        f"\n\n**Cut:** {DIFF_LINES} of {len(lines)} lines shown, {cut} left out." if cut > 0 else ""
+    )
+    return f"{fence}{lang}\n{shown}\n{fence}{note}"
+
+
+def _failing_items(report: dict) -> list[str]:
+    out = []
+    for k in ("missing_acs", "unknown_acs", "unmapped", "passes_on_base", "fails_on_head",
+              "removed_ids", "deleted_test_files", "over_budget"):  # fmt: skip
+        if report.get(k):
+            out.append(f"- `{k}`: {_clean(json.dumps(report[k]), 900)}")
+    for k in ("lint", "typecheck", "pass_to_pass"):
+        if isinstance(report.get(k), dict) and report[k].get("passed") is False:
+            out.append(f"- `{k}` failed (exit {report[k].get('exit')})")
+    return out
+
+
+def _gates_summary(report: dict) -> str:
+    m = report.get("mutation") or {}
+    mutation = m.get("summary") or m.get("skipped") or "no counts"
+    if m.get("error"):
+        mutation += f"; error: {_clean(m['error'], 300)}"
+    return (
+        f"passed **{report.get('passed')}**; missing ACs {report.get('missing_acs')}; new tests "
+        f"{len(report.get('new_ids', []))}, valid {len(report.get('valid_tests', []))}; lint "
+        f"{report.get('lint', {}).get('passed')}; pass_to_pass "
+        f"{report.get('pass_to_pass', {}).get('passed')}.\nMutation: {_clean(mutation, 500)}"
+    )
+
+
+def base_tests_evidence(ctx, entry: dict) -> str:
+    """D25: what a person needs to decide a "the fix pass edited base tests" block, from the host's
+    own records and the trusted repository. Never from a run folder, and the host runs no git in
+    a work repository: the trusted one holds the same commits, fetched when the gates ran."""
+    from . import fixloop  # as in `_passes`: an import at the top would close a cycle
+
+    key, repo = entry["key"], entry["repo"]
+    gates = records.load(key, "gates", entry["loaded_at"], ctx.root)
+    if not gates:
+        raise HarnessError("there is no gates record for this load")
+    latest = gates[-1]["data"]
+    base, head = latest["base"], latest["head"]
+    # the head the block rule compares with: the first fix pass's entry of this attempt
+    tried = [e for e in fixloop.attempt_entries(key, base, ctx.root) if e.get("head")]
+    if not tried:
+        raise HarnessError("the fix ledger names no first head for this attempt")
+    first_head = tried[0]["head"]
+    first = next((g["data"] for g in gates if g["data"].get("head") == first_head), None)
+    tr = trusted.trusted_repo(Path(repo), ctx.root)
+    globs = ctx.repo_cfg(repo).get("commands", {}).get("test_globs", ["tests/*"])
+    named = fixloop.base_tests_changed(tr, base, first_head, head, globs)
+    if not named:
+        raise HarnessError("no test file that exists on base differs between the two heads")
+    paths = [f":(literal){n}" for n in named]
+    show = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames")
+    items = _failing_items(first) if first is not None else []
+    why = "\n".join(items) or (
+        "- none recorded (the fix pass came from the review)"
+        if first is not None
+        else "- there is no gates record at that head"
+    )
+    return "\n\n".join(
+        [
+            "## To decide this block",
+            f"base `{base}`, first head `{first_head}`, head now `{head}`. Base test files the fix "
+            f"pass changed: {', '.join(f'`{n}`' for n in named)}.",
+            f"### 1. Failing items of the first gates run\n{why}",
+            f"### 2. The fix pass's diff of those files\n"
+            f"{_fenced(_git(tr, *show, first_head, head, '--', *paths))}",
+            f"### 3. The whole ticket's diff of those files\n"
+            f"{_fenced(_git(tr, *show, base, head, '--', *paths))}",
+            f"### 4. Files the fix pass touched\n"
+            f"{_fenced(_git(tr, *show, '--stat', first_head, head), '')}",
+            f"### 5. Latest gates record\n{_gates_summary(latest)}",
+        ]
+    )
+
+
 def block_report(ctx, entry: dict, info: dict) -> str:
     key, since = entry["key"], entry["loaded_at"]
     have = [
@@ -266,6 +357,13 @@ def block_report(ctx, entry: dict, info: dict) -> str:
             f"## Latest review (cost ${r.get('cost_usd')}, decision {r.get('decision')})\n"
             f"{_findings(r, 300)}\n{_proofs(r)}"
         )
+    from . import fixloop
+
+    if fixloop.BASE_TESTS_BLOCK in info["reason"]:
+        try:
+            parts.append(base_tests_evidence(ctx, entry))
+        except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            parts.append(f"## To decide this block\n(not available: {_clean(str(exc), 300)})")
     return "\n\n".join(parts) + "\n"
 
 
