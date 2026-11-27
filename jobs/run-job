@@ -22,6 +22,10 @@ git -C "$WORK/product-design" remote remove origin
 mkdir "$SPOOL/outbox/$ID"
 chmod 755 "$SPOOL/outbox/$ID"   # the runner reads it
 git clone -q "$KIT_URL" "$WORK/agent-harness"
+# Tried on this CLI (D26-jobs.md): --setting-sources "" ignores a cloned folder's own settings;
+# --tools removes every other built-in tool (without it a session has RemoteTrigger, CronCreate,
+# SendMessage and more); the settings file does NOT confine where files are written: the job user
+# and the unit do that.
 PROMPT=$(sed "s/{ID}/$ID/g" "$LIB/prompt.txt")
 cd "$WORK/product-design"
 exec claude -p \
@@ -29,7 +33,8 @@ exec claude -p \
   --settings "$LIB/settings.json" \
   --setting-sources "" \
   --strict-mcp-config \
+  --tools "Bash,Read,Edit,Write,Glob,Grep" \
   --add-dir "$WORK/agent-harness" "$SPOOL/proof" "$SPOOL/outbox/$ID" \
   --model "$MODEL" \
   --max-budget-usd "$MAX_BUDGET_USD" \
-  -- "$PROMPT"
+  -- "$PROMPT" < /dev/null

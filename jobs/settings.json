@@ -13,7 +13,8 @@
       "Bash(systemctl *)", "Bash(crontab *)", "Bash(gh *)", "Bash(claude *)",
       "Read(**/.env*)", "Read(**/*.pem)", "Read(**/*.key)", "Read(**/.ssh/**)",
       "Read(**/.claude/**)", "Read(**/.config/gh/**)", "Read(**/.git-credentials)",
-      "WebFetch", "WebSearch", "Agent"
+      "WebFetch", "WebSearch", "Agent", "Skill", "RemoteTrigger", "CronCreate", "CronDelete",
+      "ScheduleWakeup", "SendMessage", "PushNotification", "DesignSync"
     ]
   }
 }

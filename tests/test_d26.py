@@ -400,6 +400,7 @@ def test_the_job_script_gives_a_clone_with_nowhere_to_push_and_its_report_gets_o
     assert f"{JOB}.md" in (tmp_path / "seen").read_text()
     args = (tmp_path / "args").read_text()
     assert "dontAsk" in args and "--strict-mcp-config" in args and f"job id is {JOB}." in args
+    assert "--tools\nBash,Read,Edit,Write,Glob,Grep\n" in args
     again = subprocess.run(
         ["sh", str(TOP / "jobs" / "run-job"), JOB], env=env, capture_output=True, check=False
     )
@@ -637,13 +638,16 @@ def test_the_job_command_and_units_are_the_narrow_ones():
                  "--max-budget-usd"):  # fmt: skip
         assert flag in run
     assert "skip-permissions" not in run and "bypassPermissions" not in run
+    assert '--tools "Bash,Read,Edit,Write,Glob,Grep" \\' in run
     unit = (TOP / "systemd" / "jobs" / "harness-job@.service").read_text()
     for line in ("User=harness-job", "NoNewPrivileges=yes", "TimeoutStartSec=2h",
-                 "ProtectSystem=strict", "/run/docker.sock"):  # fmt: skip
+                 "ProtectSystem=strict", "/run/docker.sock", " -/srv ",
+                 "EnvironmentFile=/etc/harness-job/claude.env"):  # fmt: skip
         assert line in unit
     assert "SupplementaryGroups" not in unit
     perms = json.loads((TOP / "jobs" / "settings.json").read_text())["permissions"]
     assert perms["defaultMode"] == "dontAsk"
     assert {"Bash(sudo *)", "Bash(docker *)", "Bash(claude *)"} <= set(perms["deny"])
+    assert {"RemoteTrigger", "CronCreate", "SendMessage", "Agent", "Skill"} <= set(perms["deny"])
     assert not any("docker" in a or "sudo" in a for a in perms["allow"])
     assert "{ID}" in (TOP / "jobs" / "prompt.txt").read_text()

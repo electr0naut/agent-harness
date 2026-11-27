@@ -9,6 +9,10 @@ Group=harness-job
 ExecStart=/usr/local/lib/harness-jobs/run-job %i
 Environment=HOME=/home/harness-job
 Environment=PATH=/home/harness-job/.local/bin:/usr/local/bin:/usr/bin:/bin
+# the CLI is a root-owned copy: it does not update itself
+Environment=DISABLE_AUTOUPDATER=1
+# the one Claude credential (D26-setup.md). Root-owned, mode 600: systemd reads it as root.
+EnvironmentFile=/etc/harness-job/claude.env
 # the time cap (this CLI has no turn cap)
 TimeoutStartSec=2h
 NoNewPrivileges=yes
@@ -22,4 +26,4 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 ReadWritePaths=/home/harness-job /var/lib/harness-jobs/proof/requests /var/lib/harness-jobs/outbox
-InaccessiblePaths=-/home/ubay -/run/docker.sock -/var/run/docker.sock -/srv/hermes -/var/lib/docker
+InaccessiblePaths=-/home/ubay -/run/docker.sock -/var/run/docker.sock -/srv -/var/lib/docker
