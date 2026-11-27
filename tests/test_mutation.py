@@ -272,8 +272,14 @@ def test_the_gate_report_says_mutation_is_off_by_default(calc_repo):
     assert rep["mutation"]["ran"] is False and "off" in rep["mutation"]["skipped"]
 
 
+IN_HERMES = Path("/opt/hermes")  # the container the real engines are installed for
+
+
 def mutmut_usable() -> bool:
-    """True only where the container's venv can actually run (its interpreter path exists)."""
+    """True only where the container's venv can actually run (its interpreter path exists). Outside
+    that container nothing of the live kit is looked at: this runs while tests are collected."""
+    if not IN_HERMES.is_dir() or not MUTMUT.exists():
+        return False
     try:
         return subprocess.run([str(MUTMUT), "--version"], capture_output=True).returncode == 0
     except OSError:

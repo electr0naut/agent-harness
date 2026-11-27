@@ -1,6 +1,7 @@
 """D5: the host runner runs only code and config that a container worker cannot edit."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -65,21 +66,22 @@ def test_the_guard_checks_the_package_folder_and_every_config_file(tmp_path):
         hostkit.guard([home / "harness.host.toml"], local, root=mount / "kit")  # code under it
 
 
-def test_the_runner_refuses_to_start_from_a_mounted_kit(tmp_path, capsys, monkeypatch):
-    # `main` records every pass: without this, on the harness VM it writes the LIVE status file
-    monkeypatch.setattr(reviewer, "KIT", tmp_path)
+def test_the_runner_refuses_to_start_from_a_mounted_kit(tmp_path, capsys):
     local = tmp_path / "local.toml"
     local.write_text(f'[host]\ncontainer_mounts = ["{KIT}"]\n')  # this very kit is "mounted"
     rc = reviewer.main(["--config", str(KIT / "harness.host.toml"), "--local", str(local)])
     assert rc == 2 and "refuses to start" in capsys.readouterr().err
-    assert "refuses to start" in (tmp_path / "work" / "runner-status.json").read_text()
+    # `main` records every pass: in the test's own folder (conftest), never in the live kit
+    status = reviewer.KIT / "work" / "runner-status.json"
+    assert tmp_path in status.parents and "refuses to start" in status.read_text()
 
 
-def test_the_runner_refuses_to_start_without_a_local_config(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(reviewer, "KIT", tmp_path)
+def test_the_runner_refuses_to_start_without_a_local_config(tmp_path, capsys):
     rc = reviewer.main(["--local", str(tmp_path / "missing.toml")])
     assert rc == 2 and "no container mounts" in capsys.readouterr().err
-    assert "no container mounts" in (tmp_path / "work" / "runner-status.json").read_text()
+    # `main` records every pass: in the test's own folder (conftest), never in the live kit
+    status = reviewer.KIT / "work" / "runner-status.json"
+    assert tmp_path in status.parents and "no container mounts" in status.read_text()
 
 
 def test_schemas_and_overlays_come_from_the_code_root_not_the_work_folder():
@@ -192,7 +194,8 @@ def test_the_code_that_runs_is_the_tree_on_pythonpath_not_a_copy_somewhere_else(
     def what_runs(src: Path) -> list[str]:
         out = subprocess.run(
             [sys.executable, "-P", "-c", probe], capture_output=True, text=True, check=True,
-            cwd=tmp_path, env={"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin"},
+            cwd=tmp_path,
+            env={"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]},
         ).stdout.split()  # fmt: skip
         return out
 

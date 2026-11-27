@@ -2,6 +2,7 @@
 """D11: full collection output, a bad card never stops the runner, one key pattern, resets."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -198,7 +199,7 @@ def test_the_reset_is_visible_in_the_ledger_and_the_tool_runs(tmp_path):
     ).stdout.strip()
     tool = __import__("pathlib").Path(__file__).parent.parent / "tools" / "reset_attempt.py"
     src = __import__("pathlib").Path(__file__).parent.parent / "src"
-    env = {"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin"}
+    env = {"PYTHONPATH": str(src), "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
     run = lambda *a: subprocess.run(  # noqa: E731
         [PY, str(tool), *a, "--trusted-root", str(root)], capture_output=True, text=True, env=env
     )

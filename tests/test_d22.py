@@ -1,6 +1,7 @@
 """D22: source-text tests stay out of Stryker's runs; mutation can be rerun for a landed ticket."""
 
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -266,7 +267,8 @@ def local_docker(seen):
         rest = argv[argv.index("-B") :]
         p = subprocess.run(
             [PY, *rest], cwd=cwd, capture_output=True, text=True, timeout=timeout,
-            env={"PYTHONPATH": str(TOP / "src"), "PATH": "/usr/bin:/bin"}, check=False,
+            env={"PYTHONPATH": str(TOP / "src"), "PATH": "/usr/bin:/bin",
+                 "HOME": os.environ["HOME"]}, check=False,
         )  # fmt: skip
         return p.returncode, p.stdout + p.stderr
 

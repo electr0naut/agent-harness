@@ -2,6 +2,7 @@
 """D13: a person's approval of one fix-pass edit to base tests, recorded in the ledger."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -103,7 +104,7 @@ def test_the_tool_writes_the_entry_with_the_trusted_main_as_base(tmp_path):
         ["git", "-C", str(repo), "rev-parse", "main"], capture_output=True, text=True
     ).stdout.strip()
     top = Path(__file__).parent.parent
-    env = {"PYTHONPATH": str(top / "src"), "PATH": "/usr/bin:/bin"}
+    env = {"PYTHONPATH": str(top / "src"), "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"]}
 
     def run(*a):
         return subprocess.run(
