@@ -5,9 +5,10 @@
 Host only, operator only. It takes the landed range from the host's approval record (or from --base
 and --head for a ticket that has none), checks it against the trusted repository, makes a plain
 throwaway copy of the head, and runs the gate's own mutation step on it inside the container, with
-the same config and the same changed-line ranges (`gates.changed_line_map`). The result and the
-engine's whole output are added to the ticket's host records. Nothing else is changed: no
-repository, card, run file or ledger. It refuses while a worker card of that repository is running.
+the same config and the same changed-line ranges (`gates.changed_line_map`). The result, the
+engine's whole output and Stryker's raw report are added to the ticket's host records. Nothing
+else is changed: no repository, card, run file or ledger. It refuses while a worker card of that
+repository is running.
 """
 
 from __future__ import annotations
@@ -27,6 +28,10 @@ from pathlib import Path
 from harness import HarnessError, hostkit, isolated, keys, pipeline, records, repos, trusted
 from harness.gates import changed_line_map, deps_dir
 from harness.mutation import LOG_NAME
+
+RAW_REPORT = "reports/mutation/mutation.json"  # Stryker's own report, in the tree it ran on
+# not `.json`: `records.load` globs `*-mutation-rerun-*.json` and would read the report as a record
+RAW_SUFFIX = ".stryker-report"
 
 CONTAINER_KIT = Path("/srv/lab/agent-harness")
 Docker = Callable[[list[str], int], tuple[int, str]]
@@ -48,6 +53,18 @@ def busy_card(board_json: str, repo: str) -> str | None:
         if c.get("status") == "running" and c.get("assignee") and path.endswith(f"/work/{repo}"):
             return c["title"]
     return None
+
+
+def keep_raw_report(tree: Path, record: Path) -> Path | None:
+    """Copy Stryker's whole report beside the record: the record lists only some survivors and no
+    untested mutant. The tree is in the container's work folder, so only a plain file that really
+    lies inside it is read."""
+    report = tree / RAW_REPORT
+    if not report.is_file() or report.resolve() != tree.resolve() / RAW_REPORT:
+        return None  # nothing was written, or a link points somewhere else
+    kept = record.with_name(record.stem + RAW_SUFFIX)
+    shutil.copyfile(report, kept)
+    return kept
 
 
 def landed_range(args, root: Path) -> tuple[str, str, str]:
@@ -148,8 +165,9 @@ def rerun(args, docker: Docker, board: Callable[[list[str]], str]) -> dict:
         log = scratch / LOG_NAME
         if log.is_file() and not log.is_symlink():
             shutil.copyfile(log, saved.with_name(saved.stem + ".log"))
+        raw = keep_raw_report(tree, saved)
         return {"key": args.key, "repo": repo, "base": base, "head": head, "mutation": field,
-                "record": str(saved)}  # fmt: skip
+                "record": str(saved), "raw_report": str(raw) if raw else None}  # fmt: skip
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

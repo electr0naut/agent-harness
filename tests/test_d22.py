@@ -373,6 +373,45 @@ def test_a_rerun_that_errors_says_so_and_exits_1(tmp_path, monkeypatch):
     assert "no report" in saved["data"]["mutation"]["error"]
 
 
+def test_the_rerun_keeps_strykers_whole_report_beside_its_record(tmp_path, monkeypatch, capsys):
+    w = World(tmp_path)
+    assert rerun(w, monkeypatch, *explicit(w)) == 0
+    out = json.loads(capsys.readouterr().out)
+    folder = records.folder("SMP-1", w.root)
+    (kept,) = folder.glob("*.stryker-report")
+    assert out["raw_report"] == str(kept) and kept.stem == Path(out["record"]).stem
+    raw = json.loads(kept.read_text())
+    assert [m["status"] for m in raw["files"]["src/framing.js"]["mutants"]]  # the engine's own
+    assert kept.read_text() == json.dumps(raw)  # byte for byte what the engine wrote
+    (only,) = records.load("SMP-1", "mutation-rerun", 0, w.root)  # not read as a second record
+    assert only["data"]["head"] == w.head
+    assert statefile.mutation_error({"key": "SMP-1", "loaded_at": 0}, w.root) is None
+
+
+def test_a_run_without_a_report_keeps_none(tmp_path, monkeypatch, capsys):
+    w = World(tmp_path, listed=())  # the engine fails its first run and writes nothing
+    assert rerun(w, monkeypatch, *explicit(w)) == 1
+    assert json.loads(capsys.readouterr().out)["raw_report"] is None
+    assert not list(records.folder("SMP-1", w.root).glob("*.stryker-report"))
+
+
+@pytest.mark.parametrize("link", ["the report", "a folder above it"])
+def test_a_raw_report_that_is_a_link_out_of_the_tree_is_not_copied(tmp_path, link):
+    tree, outside = tmp_path / "tree", tmp_path / "outside"
+    (outside / "mutation").mkdir(parents=True)
+    (outside / "mutation" / "mutation.json").write_text("host-only")
+    if link == "the report":
+        (tree / "reports" / "mutation").mkdir(parents=True)
+        (tree / rerun_mutation.RAW_REPORT).symlink_to(outside / "mutation" / "mutation.json")
+    else:
+        tree.mkdir()
+        (tree / "reports").symlink_to(outside)
+    assert (tree / rerun_mutation.RAW_REPORT).read_text() == "host-only"
+    record = tmp_path / "000-mutation-rerun-abc.json"
+    assert rerun_mutation.keep_raw_report(tree, record) is None
+    assert not list(tmp_path.glob("*.stryker-report"))
+
+
 # --- STATE.md ---
 
 
