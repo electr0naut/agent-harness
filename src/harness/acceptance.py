@@ -79,6 +79,66 @@ def retired_ids(data: dict) -> set[str]:
     return {t for entry in data.get("retired", []) for t in entry.get("tests", [])}
 
 
+def expected_files(cfg: dict, repo_name: str, ticket: str, hidden: Path) -> list[str]:
+    """D24: the hidden files that must pass in full once `ticket` has landed, from the reviewed
+    `[expected_hidden.<repo>]` table. A ticket that is not in it: none. A malformed entry, or a
+    file that is not in the host copy, is an error: the run does not happen and the gate stays shut.
+    """
+    table = cfg.get("expected_hidden", {})
+    if not isinstance(table, dict) or not isinstance(table.get(repo_name, {}), dict):
+        raise HarnessError("[expected_hidden] must hold one table per repository")
+    mine = table.get(repo_name, {})
+    if ticket not in mine:
+        return []
+    names = mine[ticket]
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise HarnessError(f"[expected_hidden.{repo_name}] {ticket} must be a list of file names")
+    present = {p.name for p in hidden.glob(score.score_settings(cfg)["hidden_glob"])}
+    missing = sorted(set(names) - present)
+    if missing:
+        raise HarnessError(
+            f"{ticket} expects hidden files that are not in the host copy: {', '.join(missing)}"
+        )
+    return sorted(set(names))
+
+
+def judge_expected(names: list[str], rows: list, declared: dict[str, int], file_of) -> list[dict]:
+    """One line per expected file. In full: it has results, all of them pass, and there are at
+    least as many as the tests it declares (a skipped, vanished or unloadable test is not a pass).
+    """
+    out = []
+    for name in names:
+        mine = [(t, s) for t, s in rows if file_of(t) == name]
+        passed = sum(1 for _, s in mine if s == "pass")
+        total = max(len(mine), declared.get(name, 0))
+        out.append(
+            {
+                "file": name,
+                "passed": passed,
+                "total": total,
+                "ok": total > 0 and passed == total,
+                "not_passing": sorted([t, s] for t, s in mine if s != "pass"),
+            }
+        )
+    return out
+
+
+def unmet(result: dict) -> list[dict]:
+    return [e for e in result.get("expected", []) if not e["ok"]]
+
+
+def hold_reason(result: dict) -> str:
+    """Why this result keeps the gate shut, in words; "" when it does not."""
+    parts = []
+    if result.get("regressions"):
+        parts.append("hidden regression")
+    short = unmet(result)
+    if short:
+        files = ", ".join(f"{e['file']} {e['passed']} of {e['total']}" for e in short)
+        parts.append(f"expected hidden tests not passing: {files}")
+    return "; ".join(parts)
+
+
 def run(
     cfg: dict, repo: Path, hidden: Path, history: Path, ticket: str, kit: Path, root=None
 ) -> dict:
@@ -87,6 +147,7 @@ def run(
     files = sorted(hidden.glob(st["hidden_glob"]))
     if not files:
         raise HarnessError(f"no hidden test files ({st['hidden_glob']}) in {hidden}")
+    expected = expected_files(cfg, repo.name, ticket, hidden)  # before anything runs
     # D20: never under work/: a separate no-network container, from a host-only folder
     sha, rows, names = isolated.score(cfg, repo, hidden, root)
 
@@ -123,6 +184,10 @@ def run(
         "regressions": regressions,
         "retired": retired,
         "failing": sorted([t, s] for t, s in status.items() if s != "pass"),
+        # from every result row, not from `status`: two tests of one name must not hide one another
+        "expected": judge_expected(
+            expected, rows, {x["file"]: x["total"] for x in per_file}, file_of
+        ),
     }
     prev["passed"] = sorted(before | now_pass)  # "ever passed": a regression stays flagged
     prev["runs"].append({"ticket": ticket, "main": sha, "passed": len(now_pass)})
@@ -142,6 +207,13 @@ def markdown(summary: dict) -> str:
         note = "module did not import (feature not built yet?)" if f["import_error"] else ""
         out.append(f"| {f['file']} | {f['passed']} | {f['total']} | {note} |")
     out.append("")
+    if summary.get("expected"):
+        out.append(f"Hidden files expected to pass in full once {summary['ticket']} has landed:")
+        for e in summary["expected"]:
+            verdict = "met" if e["ok"] else "**NOT MET**"
+            out.append(f"- `{e['file']}`: {e['passed']} of {e['total']} pass, {verdict}")
+            out.extend(f"  - `{t}` ({s})" for t, s in e["not_passing"])
+        out.append("")
     if summary.get("copies"):
         c = summary["copies"]
         out.append(

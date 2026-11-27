@@ -302,8 +302,9 @@ class Applier:
         return f"released hold {card['id']} before {d['key']}"
 
     def _release_gate(self, d: dict, cards: list[dict]) -> str | None:
-        """D20: after a hidden regression the ticket's own gate is the hold. Only a gate the runner
-        is holding can be released; one still waiting for its acceptance run cannot."""
+        """D20, D24: when the runner holds a ticket (a hidden regression, or its expected hidden
+        tests not passing) its own gate is the hold. Only a gate the runner is holding can be
+        released; one still waiting for its acceptance run cannot."""
         entry = pipeline.held_entry(d["key"], self.root)
         if entry is None:
             return None
@@ -311,7 +312,9 @@ class Applier:
         if gate is None or gate["status"] == "done":
             return None
         self.kanban(["complete", gate["id"], "--summary", f"released by {d['id']}"])
-        return f"released {gate_title(d['key'])} ({gate['id']}), held after a hidden regression"
+        why = acceptance.hold_reason(entry["result"] or {})
+        held = "after a hidden regression" if why == "hidden regression" else f"for: {why}"
+        return f"released {gate_title(d['key'])} ({gate['id']}), held {held}"
 
 
 def _safe(text: str) -> str:

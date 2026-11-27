@@ -4,10 +4,10 @@
 polls once a minute can never get in between two tickets by being quick. Instead the loader puts a
 **gate card**, `accept <KEY>`, after each ticket's `scribe`, and everything that follows the ticket
 waits on the gate, not on the scribe. The gate is unassigned, so no worker ever takes it. Only this
-module completes it, after the hidden suite has run without a regression. A ticket whose acceptance
-run has not happened therefore holds the queue by itself, also when the runner is stopped, broken
-or not deployed. On a regression the gate stays open: it *is* the hold, and a `release` decision
-for that ticket completes it.
+module completes it, after the hidden suite has run without a regression and with the ticket's own
+expected files (D24) passing in full. A ticket whose acceptance run has not happened therefore holds
+the queue by itself, also when the runner is stopped, broken or not deployed. Otherwise the gate
+stays open: it *is* the hold, and a `release` decision for that ticket completes it.
 
 What has been loaded and what is finished is kept in host-only state (`pipeline.json`), so a worker
 cannot take a ticket off the list. Nothing here is read from a work folder.
@@ -114,7 +114,7 @@ def open_gate(repo: str, cards: dict[str, dict], root: Path | None = None) -> st
 
 
 def held_entry(key: str, root: Path | None = None) -> dict | None:
-    """The newest ticket `key` that is being held by its own gate after a regression."""
+    """The newest ticket `key` that is being held by its own gate."""
     mine = [e for e in read_registry(root) if e["key"] == key and not e["dropped"]]
     return mine[-1] if mine and mine[-1]["held"] else None
 
@@ -141,6 +141,8 @@ def run_acceptance(ctx: Context, repo: str, key: str) -> dict:
     cfg = ctx.repo_cfg(repo)
     table = copies.table(cfg, repo)
     if table is None:
+        if key in cfg.get("expected_hidden", {}).get(repo, {}):
+            raise HarnessError(f"{key} expects hidden files, but {repo} has no hidden suite")
         return {
             "enabled": False, "regressions": [], "failing": [],
             "markdown": "Hidden acceptance suite: not enabled for this repository.",
@@ -156,6 +158,7 @@ def run_acceptance(ctx: Context, repo: str, key: str) -> dict:
         "enabled": True,
         "regressions": summary["regressions"],
         "failing": summary["failing"],
+        "expected": summary["expected"],
         "passed": summary["passed"],
         "total": summary["total"],
         "trusted_main": summary["trusted_main"],
@@ -168,7 +171,7 @@ def _children(ctx: Context, cards: dict, parent: str) -> list[dict]:
     return [cards[c] for c in shown.get("children", []) if c in cards]
 
 
-def _hold_dependents(ctx: Context, entry: dict, cards: dict) -> list[str]:
+def _hold_dependents(ctx: Context, entry: dict, cards: dict, why: str) -> list[str]:
     """Only when the gate is already open (someone else completed it): a `hold` card before each
     triage that is still waiting or ready, the same card the `hold` decision makes."""
     from .loader import create_card
@@ -182,7 +185,7 @@ def _hold_dependents(ctx: Context, entry: dict, cards: dict) -> list[str]:
         body_dir = ctx.kit / "work" / "cards" / nxt
         body_dir.mkdir(parents=True, exist_ok=True)
         body = body_dir / "hold.md"
-        body.write_text(f"Hold before {nxt}: hidden regression after {entry['key']}.\n")
+        body.write_text(f"Hold before {nxt}, after {entry['key']}: {why}.\n")
         hid = create_card(ctx.kanban, hold_title(nxt), body, f"{nxt}:hold:acc:{entry['gate']}")
         ctx.kanban(["link", hid, child["id"]])
         placed.append(f"{hid} before {nxt}")
@@ -227,16 +230,18 @@ def finish_pass(ctx: Context) -> None:
                 c["title"] for c in after.values() if c["status"] == "running" and c.get("assignee")
             )
             entry = _update(ctx, index, result=result, scribe_done_at=scribe.get("completed_at"))
-        regressed = bool(entry["result"]["regressions"])
-        if regressed and not entry["held"]:
+        why = acceptance.hold_reason(
+            entry["result"]
+        )  # D24: a regression, or its own tests not passing
+        if why and not entry["held"]:
             # the hold is in place and recorded before anything is published
             placed = []
             if gate is None or gate["status"] == "done":
-                placed = _hold_dependents(ctx, entry, cards)
+                placed = _hold_dependents(ctx, entry, cards, why)
             entry = _update(ctx, index, held=True)
-            ctx.events.append(f"hold: hidden regression after {key}")
-            ctx.log(f"{key}: hidden regression; held by {', '.join(placed) or gate_title(key)}")
-        elif not regressed and gate is not None and gate["status"] != "done":
+            ctx.events.append(f"hold: {why} after {key}")
+            ctx.log(f"{key}: {why}; held by {', '.join(placed) or gate_title(key)}")
+        elif not why and gate is not None and gate["status"] != "done":
             ctx.kanban(["complete", gate["id"], "--summary", f"{key}: hidden suite passed"])
         try:
             evidence.queue_ticket(ctx, entry)

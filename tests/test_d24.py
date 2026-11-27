@@ -1,0 +1,186 @@
+"""D24: the gate also holds when a ticket's own hidden tests do not pass in full."""
+
+import tomllib
+from pathlib import Path
+
+import pytest
+from test_d20 import CFG, REPO, release, w  # noqa: F401  (the pipeline world fixture)
+
+from harness import HarnessError, acceptance, isolated, pipeline, publish, statefile
+
+TOP = Path(__file__).parent.parent
+MINE, OTHER = "acc-filters.test.js", "acc-other.test.js"
+
+
+def two_tests(name):
+    return f"test('one', () => {{}});\ntest('two', () => {{}});\n// {name}\n"
+
+
+class Suite:
+    """The real `run_acceptance` and `acceptance.run`; only the container scorer and the check of
+    the recorded copies are replaced. `rows` is what the scorer reports."""
+
+    def __init__(self, world, monkeypatch, table, files=(MINE, OTHER)):
+        self.w, self.scored = world, 0
+        self.hidden = world.root.parent / "acceptance" / REPO
+        self.hidden.mkdir(parents=True)
+        for name in files:
+            (self.hidden / name).write_text(two_tests(name))
+        self.rows = [(f"test/{f} > {t}", "pass") for f in (MINE, OTHER) for t in ("one", "two")]
+        self.cfg = CFG | {
+            "commands": {"id_sep": " > "},
+            "score": {"hidden_glob": "*.test.js", "count_regex": r"^\s*test\("},
+            "copies": {REPO: {
+                "design": "d.md", "design_to": "specs/d.md", "hidden": "acc",
+                "hidden_to": f"acceptance/{REPO}", "hidden_glob": "*.test.js",
+                "history": "acceptance-history/h.json",
+            }},
+            "expected_hidden": {REPO: table},
+        }  # fmt: skip
+        monkeypatch.setattr(acceptance, "verify_hidden", lambda *a, **k: None)
+        monkeypatch.setattr(isolated, "score", self.score)
+
+    def score(self, cfg, repo, hidden, root=None):
+        self.scored += 1
+        return "a" * 40, list(self.rows), {p.name for p in hidden.glob("*.test.js")}
+
+    def result(self, test, status):
+        self.rows = [(t, status if t.endswith(test) else s) for t, s in self.rows]
+
+    def ctx(self):
+        ctx = self.w.ctx(accept=None)
+        ctx.cfg = self.cfg
+        return ctx
+
+
+def landed(w):  # noqa: F811
+    w.load("FXL-17", "FXL-14")
+    w.land("FXL-17")
+
+
+def finish(suite):
+    ctx = suite.ctx()
+    pipeline.finish_pass(ctx)
+    return ctx
+
+
+def test_a_ticket_whose_expected_file_passes_opens_its_gate(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]})
+    landed(w)
+    finish(suite)
+    assert w.board.status("accept FXL-17") == "done"
+    assert w.board.status("FXL-14 · triage") == "ready" and not w.entry("FXL-17")["held"]
+    (item,) = publish.read_outbox(w.root)
+    md = item["files"]["docs/runs/FXL-17.md"]
+    assert "expected to pass in full once FXL-17 has landed" in md
+    assert (
+        f"- `{MINE}`: 2 of 2 pass, met" in md and "completed on the trusted main" in item["comment"]
+    )
+
+
+def test_a_failing_expected_test_holds_until_a_release(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]})
+    suite.result(f"{MINE} > two", "fail")  # never passed before, so it is not a regression
+    landed(w)
+    ctx = finish(suite)
+    why = f"expected hidden tests not passing: {MINE} 1 of 2"
+    assert w.entry("FXL-17")["held"] and w.entry("FXL-17")["result"]["regressions"] == []
+    assert w.board.status("accept FXL-17") == "ready"  # the gate is the hold
+    assert w.board.status("FXL-14 · triage") == "todo"
+    assert f"hold: {why} after FXL-17" in ctx.events
+    (item,) = publish.read_outbox(w.root)
+    assert why in item["comment"] and "HOLDS" in item["comment"]
+    assert "REGRESSED" not in item["comment"]
+    md = item["files"]["docs/runs/FXL-17.md"]
+    assert f"- `{MINE}`: 1 of 2 pass, **NOT MET**" in md and f"{MINE} > two` (fail)" in md
+    assert f"**The queue holds** ({why})" in md
+    state = statefile.build(suite.ctx(), pipeline.board(w.board), {}, [])
+    assert f"accept FXL-17 ({why} after FXL-17)" in state["holds"]
+    finish(suite)  # later passes neither open the gate nor run the suite again
+    assert w.board.status("FXL-14 · triage") == "todo" and suite.scored == 1
+    assert why in release(w, "FXL-17")
+    assert w.board.status("FXL-14 · triage") == "ready"
+
+
+@pytest.mark.parametrize("how", ["skip", "error", "gone", "unloadable"])
+def test_a_test_that_does_not_run_is_not_a_pass(w, monkeypatch, how):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]})
+    if how == "gone":
+        suite.rows = [r for r in suite.rows if not r[0].endswith(f"{MINE} > two")]
+    elif how == "unloadable":
+        suite.rows = [(f"test/{MINE} > <collection>", "error")] + suite.rows[2:]
+    else:
+        suite.result(f"{MINE} > two", how)
+    landed(w)
+    finish(suite)
+    assert w.entry("FXL-17")["held"] and w.board.status("accept FXL-17") == "ready"
+
+
+def test_two_results_of_one_name_cannot_hide_a_failure(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]})
+    suite.rows.insert(0, (f"test/{MINE} > two", "fail"))  # then a pass of the same name
+    landed(w)
+    finish(suite)
+    assert w.entry("FXL-17")["held"]
+    assert w.entry("FXL-17")["result"]["expected"][0]["total"] == 3
+
+
+def test_a_missing_expected_file_keeps_the_gate_shut_until_it_is_there(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]}, files=(OTHER,))
+    landed(w)
+    for _ in range(3):
+        finish(suite)
+    assert suite.scored == 0  # refused before anything runs
+    assert w.board.status("accept FXL-17") == "ready" and not w.entry("FXL-17")["finished"]
+    assert w.board.status("FXL-14 · triage") == "todo"
+    assert any(MINE in line and "not in the host copy" in line for line in w.logs)
+    assert any("failed to run 3 times" in a for a in w.alerts)
+    (suite.hidden / MINE).write_text(two_tests(MINE))  # what a refresh_copies would do
+    finish(suite)
+    assert w.board.status("accept FXL-17") == "done"
+
+
+def test_a_ticket_that_is_not_in_the_table_behaves_as_before(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-14": ["acc-not-there.test.js"]})
+    suite.result(f"{MINE} > two", "fail")
+    landed(w)
+    finish(suite)
+    assert w.board.status("accept FXL-17") == "done" and not w.entry("FXL-17")["held"]
+    assert w.entry("FXL-17")["result"]["expected"] == []
+    (item,) = publish.read_outbox(w.root)
+    assert "expected to pass in full" not in item["files"]["docs/runs/FXL-17.md"]
+
+
+def test_a_regression_and_an_unmet_file_are_both_named():
+    result = {
+        "regressions": ["x"],
+        "expected": [{"file": MINE, "passed": 6, "total": 8, "ok": False}],
+    }
+    assert acceptance.hold_reason(result) == (
+        f"hidden regression; expected hidden tests not passing: {MINE} 6 of 8"
+    )
+    assert acceptance.hold_reason({"regressions": []}) == ""  # results saved before D24
+
+
+@pytest.mark.parametrize("bad", ["acc-a.test.js", [], [3], None, ["../acc-filters.test.js"]])
+def test_a_malformed_entry_is_an_error(tmp_path, bad):
+    (tmp_path / MINE).write_text("x")
+    cfg = {"score": {"hidden_glob": "*.test.js"}, "expected_hidden": {REPO: {"FXL-17": bad}}}
+    with pytest.raises(HarnessError):
+        acceptance.expected_files(cfg, REPO, "FXL-17", tmp_path)
+
+
+def test_an_expecting_ticket_cannot_pass_without_a_hidden_suite(w, monkeypatch):  # noqa: F811
+    suite = Suite(w, monkeypatch, {"FXL-17": [MINE]})
+    del suite.cfg["copies"]
+    landed(w)
+    finish(suite)
+    assert w.board.status("accept FXL-17") == "ready" and not w.entry("FXL-17")["finished"]
+
+
+def test_the_reviewed_table_matches_the_order():
+    cfg = tomllib.loads((TOP / "harness.host.toml").read_text())
+    assert cfg["expected_hidden"] == {REPO: {
+        "FXL-14": ["acc-presentation.test.js"], "FXL-15": ["acc-order-story.test.js"],
+        "FXL-16": ["acc-trades.test.js"], "FXL-17": [MINE],
+    }}  # fmt: skip

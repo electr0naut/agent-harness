@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, decisions, hostkit, pipeline, publish, records, trusted
+from . import HarnessError, acceptance, decisions, hostkit, pipeline, publish, records, trusted
 from .gates import GIT_SAFE
 
 REPORT_AS = re.compile(r"Report (?:as|in) `([\w.-]+\.md)`")
@@ -153,7 +153,8 @@ def build(ctx: pipeline.Context, cards: dict, profiles: dict, instructions) -> d
                 )
         gate = cards.get(e["gate"])
         if e["held"] and gate and gate["status"] != "done":
-            holds.append(f"{gate['title']} (hidden regression after {e['key']})")
+            why = acceptance.hold_reason(e["result"] or {})
+            holds.append(f"{gate['title']} ({why} after {e['key']})")
         if e["result"]:
             r = e["result"]
             last = {
