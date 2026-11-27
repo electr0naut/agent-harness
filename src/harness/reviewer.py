@@ -31,6 +31,7 @@ from . import (
     decisions,
     fixloop,
     hostkit,
+    jobs,
     keys,
     pipeline,
     publish,
@@ -39,6 +40,7 @@ from . import (
     repos,
     risk,
     runner_status,
+    signing,
     specs,
     statefile,
     trusted,
@@ -1172,10 +1174,27 @@ def apply_decisions(cfg: dict) -> list[str]:
         if s is None:
             return []
         applier = decisions.Applier(hermes_kanban, KIT, s, clear_attempt, cfg=cfg)
-        return [line for _, line in decisions.run_pass(applier, decisions.gh_poster(s))]
+        done = [line for _, line in decisions.run_pass(applier, decisions.gh_poster(s))]
+        queue_jobs(cfg, s, applier.bare)  # D26: after the decisions, from the same fetch
+        return done
     except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"decisions skipped: {exc}", file=sys.stderr)
         return []
+
+
+def queue_jobs(cfg: dict, s: decisions.Settings, bare: Path) -> None:
+    """D26: queue new job files and post what the launcher recorded. Off until the spool exists.
+    A problem here never stops the pass or loses a decision."""
+    try:
+        wanted = jobs.settings(cfg)
+        if wanted is None:
+            return
+        jobs.queue_pass(
+            wanted, bare, decisions.REF, jobs.git_reader(bare), decisions.gh_poster(s),
+            signing.required(),
+        )  # fmt: skip
+    except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"jobs skipped: {exc}", file=sys.stderr)
 
 
 _PASS_ERRORS = (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError)

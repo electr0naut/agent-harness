@@ -13,12 +13,14 @@ from harness import (
     fixloop,
     hostkit,
     isolated,
+    jobs,
     pipeline,
     publish,
     queue,
     records,
     reviewer,
     risk,
+    signing,
     specs,
     statefile,
     trusted,
@@ -42,6 +44,9 @@ PATHS = {
     "labels": risk.labels_path,
     "ticket texts": specs.tickets_dir,
     "scoring": isolated.scratch_root,
+    "signing switch": lambda: signing.SETTING,
+    "allowed signers": lambda: signing.SIGNERS,
+    "jobs state": jobs.state_path,
 }  # fmt: skip
 
 

@@ -1,0 +1,30 @@
+#!/bin/sh
+# D26: runs one job as the job user. Installed root-owned at /usr/local/lib/harness-jobs/run-job and
+# started by harness-job@<id>.service. A job folder is made fresh and never reused.
+set -eu
+umask 077
+ID="$1"
+LIB=/usr/local/lib/harness-jobs
+SPOOL=/var/lib/harness-jobs
+. "$LIB/jobs.env"   # root-owned: BRANCH, PRODUCT_URL, KIT_URL, MODEL, MAX_BUDGET_USD
+case "$ID" in J-????????-*) ;; *) echo "not a job id: $ID" >&2; exit 64 ;; esac
+COMMIT=$(head -c 40 "$SPOOL/queue/$ID")
+case "$COMMIT" in *[!0-9a-f]*|"") echo "not a commit sha" >&2; exit 64 ;; esac
+WORK="$HOME/jobs/$ID"
+mkdir -p "$HOME/jobs"
+mkdir "$WORK"   # fails if it exists
+git clone -q --branch "$BRANCH" "$PRODUCT_URL" "$WORK/product-design"
+# the job reads its file, RULES.md and HANDOFF.md as they were when the runner accepted the job
+git -C "$WORK/product-design" checkout -q -B "$BRANCH" "$COMMIT"
+git clone -q "$KIT_URL" "$WORK/agent-harness"
+PROMPT=$(sed "s/{ID}/$ID/g" "$LIB/prompt.txt")
+cd "$WORK/product-design"
+exec claude -p \
+  --permission-mode dontAsk \
+  --settings "$LIB/settings.json" \
+  --setting-sources "" \
+  --strict-mcp-config \
+  --add-dir "$WORK/agent-harness" "$SPOOL/proof" \
+  --model "$MODEL" \
+  --max-budget-usd "$MAX_BUDGET_USD" \
+  -- "$PROMPT"

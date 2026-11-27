@@ -1,0 +1,9 @@
+# D26: the launcher (root, because it records in a folder no job can write and starts the job unit).
+[Unit]
+Description=Harness job launcher (one job at a time)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/harness-jobs/dispatch.py
+# it waits for the job, whose own cap is 2 h
+TimeoutStartSec=3h

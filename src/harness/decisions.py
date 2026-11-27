@@ -32,6 +32,7 @@ from . import (
     loader,
     pipeline,
     rerun,
+    signing,
     trusted,
 )
 from .gates import GIT_SAFE
@@ -436,12 +437,18 @@ def run_pass(
     """Fetch, then apply every decision not yet recorded. Returns [(id, line)]."""
     s, root = applier.s, applier.root
     state = read_state(root)  # corrupt: raises, nothing is applied
+    need = signing.required()  # D26: read before anything; unclear raises, nothing is applied
     bare = applier.bare = fetch(s, root)
     done: list[tuple[str, str]] = []
     for did, path, size in list_files(bare, s):
         if did in state:
             continue
         try:
+            # before the file is even parsed, so that an unsigned one can neither act nor
+            # (by being deferred) hold the later ones back
+            unsigned = need and signing.why_not_signed(bare, REF, path, need)
+            if unsigned:
+                raise HarnessError(f"not signed: {unsigned}")
             if size > MAX_BYTES:
                 raise HarnessError(f"file is larger than {MAX_BYTES} bytes")
             decision = parse(_git(bare, "show", f"{REF}:{path}"), did)

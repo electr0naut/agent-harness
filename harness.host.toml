@@ -182,6 +182,17 @@ overlay = "eval/fixture-js/harness.js.toml"
 [repos.fix-lens]
 overlay = "eval/fix-lens/harness.fixlens.toml"
 
+# D26: one-shot jobs and the proof runner. Both stay off until the folders exist, which the
+# owner's setup makes (D26-setup.md). Signed decisions have their own switch, a host-only file that
+# no deploy touches (src/harness/signing.py).
+[jobs]
+dir = "docs/agent-harness/jobs"
+spool = "/var/lib/harness-jobs"
+
+[proof]
+spool = "/var/lib/harness-jobs"
+remote = "https://github.com/electr0naut/agent-harness.git"
+
 # D15: the reviewer's decisions, as JSON files on the review branch. The host runner fetches the
 # branch into a host-only bare repository and applies each file once, in id order. Read only from
 # this host-only config. Whoever can push to that branch can write a decision (D15 report).

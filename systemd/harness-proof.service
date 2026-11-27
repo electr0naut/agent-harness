@@ -1,0 +1,10 @@
+# D26: the proof runner, as the owner of the harness. Does nothing until the spool exists.
+[Unit]
+Description=Harness proof runner (one request per pass)
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=%h/.local/share/agent-harness/kit/src
+WorkingDirectory=%h/.local/share/agent-harness/kit
+ExecStart=%h/.local/share/agent-harness/kit/.venv/bin/python -P -m harness.proofrun
+TimeoutStartSec=1200

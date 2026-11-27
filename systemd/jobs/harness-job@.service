@@ -1,0 +1,25 @@
+# D26: one job, as the job user. Started only by the launcher.
+[Unit]
+Description=Harness one-shot job %i
+
+[Service]
+Type=oneshot
+User=harness-job
+Group=harness-job
+ExecStart=/usr/local/lib/harness-jobs/run-job %i
+Environment=HOME=/home/harness-job
+Environment=PATH=/home/harness-job/.local/bin:/usr/local/bin:/usr/bin:/bin
+# the time cap (this CLI has no turn cap)
+TimeoutStartSec=2h
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/home/harness-job /var/lib/harness-jobs/proof/requests
+InaccessiblePaths=-/home/ubay -/run/docker.sock -/var/run/docker.sock -/srv/hermes -/var/lib/docker
