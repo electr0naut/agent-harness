@@ -62,7 +62,7 @@ def stall_message(board, state, now):
     if active and idle >= STALL_S and not state.get("stall_pinged"):
         state["stall_pinged"] = True
         names = ", ".join(c.get("title", c["id"]) for c in active[:3])
-        return f"⏳ no card has changed state for {int(idle // 60)} min; waiting: {names}"
+        return f"idle: no card has changed state for {int(idle // 60)} min; waiting: {names}"
     return None
 
 
@@ -77,7 +77,7 @@ def runner_message(status, state):
         return None
     state["runner_pinged_since"] = since
     n, why = status["consecutive_failures"], str(status.get("message", ""))[:160]
-    return f"🛑 host reviewer runner failed {n} passes in a row since {since}: {why}"
+    return f"alert: host reviewer runner failed {n} passes in a row since {since}: {why}"
 
 
 def read_runner_status(path=RUNNER_STATUS):
@@ -100,9 +100,9 @@ def main(now=None):
         title = c.get("title", "")
         if c["status"] == "blocked":
             who = c.get("assignee") or "no assignee"
-            events["blocked:" + c["id"]] = f"⛔ {title} blocked ({who})"
+            events["blocked:" + c["id"]] = f"stuck: {title} blocked ({who})"
         elif c["status"] == "done" and c.get("assignee") == "scribe":
-            events["done:" + c["id"]] = "✅ " + title.replace(" · scribe", "") + " finished"
+            events["done:" + c["id"]] = "done: " + title.replace(" · scribe", "") + " finished"
     if first:
         seen, new = set(events), []
     else:

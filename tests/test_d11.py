@@ -295,6 +295,23 @@ def test_the_old_state_file_format_still_loads(tmp_path):
     assert n.load_state(str(tmp_path / "none.json")) is None
 
 
+def test_notify_messages_are_plain_ascii():
+    import ast
+    from pathlib import Path
+
+    path = Path(__file__).parent.parent / "tools" / "harness_notify.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    bad = [
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        # the middle dot is the board's own title separator, matched but never sent
+        and not node.value.replace("·", "").isascii()
+    ]
+    assert not bad, f"non-ASCII string literals: {bad}"
+
+
 def test_the_runner_records_each_pass_and_a_skipped_pass_records_nothing(tmp_path, monkeypatch):
     from harness import reviewer
 
