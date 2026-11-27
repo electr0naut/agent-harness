@@ -1,5 +1,10 @@
 """D12: one-line harness deploy: `harness-deploy <40-hex sha> [--dry-run]`.
 
+It refuses while a worker card of any repository is running, and names it (D25-code-review): checked
+after the password prompt and **again just before anything is switched**. There is no override. A
+board that cannot be read refuses too. A card that starts in the seconds after the second check is
+not stopped by this.
+
 In order, stopping at the first failure with a clear message:
  1. the sha must be 40 lowercase hex characters; `sudo -v` once, so there is one password prompt;
  2. `git fetch` in the dev clone; the sha must exist there;
@@ -20,6 +25,7 @@ In order, stopping at the first failure with a clear message:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shlex
 import subprocess
@@ -73,6 +79,31 @@ def make_runner(bins: Bins, dry_run: bool, say: Callable[[str], None]) -> Run:
     return runner
 
 
+def refuse_while_a_card_runs(runner: Run, container: str, dry_run: bool) -> None:
+    """A running card with an assignee is a worker at work (gate cards have none). Anything that
+    keeps the board from being read for certain is a refusal, never a pass."""
+    out = runner(
+        ["docker", "exec", "-u", "hermes", container, "hermes", "kanban", "list", "--json"], None
+    )
+    if dry_run:
+        return
+    try:
+        running = [
+            f"{c['title']} ({c['id']})"
+            for c in json.loads(out)
+            if c["status"] == "running" and c.get("assignee")
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise HarnessError(
+            f"the board could not be read, so nothing was changed: {type(exc).__name__}"
+        ) from exc
+    if running:
+        raise HarnessError(
+            f"a worker card is running: {'; '.join(running)}. Nothing was changed. Deploy when "
+            "no card is running."
+        )
+
+
 def wrapper_text(kit: Path) -> str:
     return (
         "#!/bin/sh\n# Written by tools/deploy.py --install-wrapper. Runs the HOST kit's copy.\n"
@@ -111,6 +142,7 @@ def deploy(
     ck = str(container_kit)
     sg = ["git", "-C", ck, *GIT_SAFE]  # run with sudo: the container's copy is root-owned
     runner(["sudo", "-v"], None)  # one password prompt, up front
+    refuse_while_a_card_runs(runner, container, dry_run)
     runner(["git", "-C", str(clone), "fetch", "-q", "origin"], None)
     runner(["git", "-C", str(clone), "cat-file", "-e", f"{sha}^{{commit}}"], None)
     prev_host = ""
@@ -131,6 +163,7 @@ def deploy(
             f"{sha[:12]} is not a fast-forward of the container copy ({prev_ct[:12]}): "
             "refusing; nothing was changed (no reset is ever done by this tool)"
         )
+    refuse_while_a_card_runs(runner, container, dry_run)  # again: time has passed
     if dry_run:
         say("would run: deploy_host_kit.deploy (check out the sha in the host kit, record it)")
     else:

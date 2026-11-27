@@ -63,8 +63,13 @@ def world(tmp_path):
     inspect = json.dumps([{"Mounts": [{"Source": "/srv/lab"}]}])
     docker = script(
         bin_ / "docker",
-        f'echo "docker $*" >> {log}\n[ "$1" = "inspect" ] && echo \'{inspect}\'\nexit 0\n',
+        f'echo "docker $*" >> {log}\n[ "$1" = "inspect" ] && echo \'{inspect}\'\n'
+        # the board: the next file in the queue if there is one, else board.json
+        f'case "$*" in *"kanban list"*) if [ -e {tmp_path}/board.next ]; then '
+        f"cat {tmp_path}/board.json; mv {tmp_path}/board.next {tmp_path}/board.json; "
+        f"else cat {tmp_path}/board.json; fi;; esac\nexit 0\n",
     )
+    (tmp_path / "board.json").write_text("[]")
     state = tmp_path / "state"
     state.mkdir()
     (state / "reviewed-sha").write_text(c1 + "\n")
@@ -144,7 +149,10 @@ def test_the_alert_script_is_copied_only_when_it_changed(world):
     c3 = commit(w["origin"], "tools/harness_notify.py", "v2")
     info, _ = run(w, c3)
     assert info["alert_script"] == "changed"
-    docker = [c for c in calls(w) if c.startswith("docker ") and "inspect" not in c]
+    docker = [
+        c for c in calls(w) if c.startswith("docker ") and "inspect" not in c
+        and "kanban list" not in c  # the running-card check reads the board (its own tests below)
+    ]  # fmt: skip
     assert docker[0].startswith("docker exec hermes cp /opt/data/scripts/harness_notify.py")
     assert docker[0].endswith("harness_notify.py.bak-20260101-000000")  # a timestamped backup
     assert docker[1].startswith("docker cp ") and docker[1].endswith(
@@ -185,3 +193,64 @@ def test_the_wrapper_runs_the_host_kits_copy_and_never_lives_in_the_container_ki
     assert path.with_name("harness-deploy.bak").exists()
     with pytest.raises(HarnessError, match="refusing"):
         dp.install_wrapper(kit, Path("/srv/lab/agent-harness/bin/harness-deploy"))
+
+
+def card(title, status, assignee="scribe", cid="t_1bf9d87b"):
+    return {"id": cid, "title": title, "status": status, "assignee": assignee}
+
+
+def untouched(w):
+    return (
+        git(w["kit"], "rev-parse", "HEAD") == w["c1"]
+        and git(w["ct"], "rev-parse", "HEAD") == w["c1"]
+        and (w["state"] / "reviewed-sha").read_text().strip() == w["c1"]
+    )
+
+
+@pytest.mark.parametrize("assignee", ["scribe", "reviewer", "gatekeeper", "implementer"])
+def test_a_deploy_is_refused_while_a_card_runs_and_names_it(world, assignee):
+    new = commit(world["origin"], "a.txt", "2")
+    (world["tmp"] / "board.json").write_text(
+        json.dumps([card("OTHER-1 · " + assignee, "running", assignee)])
+    )
+    with pytest.raises(HarnessError, match=rf"OTHER-1 · {assignee} \(t_1bf9d87b\)"):
+        run(world, new)
+    assert untouched(world)
+
+
+def test_a_deploy_goes_through_when_no_card_is_running(world):
+    new = commit(world["origin"], "a.txt", "2")
+    idle = [card(f"FXL-1 · {s}", s) for s in ("done", "ready", "todo", "blocked")]
+    idle.append(card("accept FXL-1", "running", assignee=None))  # no worker has a gate card
+    (world["tmp"] / "board.json").write_text(json.dumps(idle))
+    run(world, new)
+    assert git(world["ct"], "rev-parse", "HEAD") == new
+    assert (world["state"] / "reviewed-sha").read_text().strip() == new
+
+
+def test_a_card_that_starts_before_the_switch_still_stops_it(world):
+    new = commit(world["origin"], "a.txt", "2")
+    # the first look finds nothing; by the second one a card has started
+    (world["tmp"] / "board.next").write_text(json.dumps([card("FXL-16 · triage", "running")]))
+    with pytest.raises(HarnessError, match="FXL-16 · triage"):
+        run(world, new)
+    assert untouched(world)
+    assert world["log"].read_text().count("kanban list") == 2
+
+
+@pytest.mark.parametrize("answer", ["", "not json", '{"a": 1}', '[{"title": "x"}]'])
+def test_a_board_that_cannot_be_read_refuses(world, answer):
+    new = commit(world["origin"], "a.txt", "2")
+    (world["tmp"] / "board.json").write_text(answer)
+    with pytest.raises(HarnessError, match="the board could not be read"):
+        run(world, new)
+    assert untouched(world)
+
+
+def test_there_is_no_override_flag(capsys):
+    with pytest.raises(SystemExit):
+        dp.main(["--help"])
+    text = capsys.readouterr().out
+    assert not any(w in text for w in ("--force", "--anyway", "--override", "--skip"))
+    with pytest.raises(SystemExit):
+        dp.main(["7" * 40, "--force"])
