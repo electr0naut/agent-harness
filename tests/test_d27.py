@@ -303,7 +303,7 @@ def test_a_waiting_card_is_not_tried_early_and_never_lands(world):
     rig.run()
     for later in (60, 4000, 5059):
         rig.clock.now = T0 + later
-        assert rig.run() == "waiting for Claude (1)" or rig.run() == "idle"
+        assert rig.run() == "waiting for Claude (1)"
     assert rig.claude.calls == 1 and not rig.landed()
     assert "complete" not in rig.board.verbs() and rig.board.verbs().count("unblock") == 0
     assert len(rig.alerts) == 1  # not one per pass
@@ -326,6 +326,25 @@ def test_a_limit_that_clears_on_the_second_try_lands_once_reviewed(world):
     assert rig.landed() and rig.waits() == {} and rig.board.card["status"] == "done"
     verbs = rig.board.verbs()
     assert verbs.index("unblock") < len(verbs) - 1 and verbs[-1] == "complete"
+
+
+def test_a_waiting_card_that_is_still_listed_as_ready_is_not_reviewed(world):
+    """Something readies it again between the re-park and the list, or the park does not stick."""
+    rig = Rig(world, LIMIT)
+    rig.run()
+    parked = rig.board.__class__.__call__
+
+    class DoesNotStick(rig.board.__class__):
+        def __call__(self, args):
+            out = parked(self, args)
+            if args[0] == "schedule":
+                self.card["status"] = "ready"
+            return out
+
+    rig.board.__class__ = DoesNotStick
+    rig.board.card["status"] = "ready"
+    assert rig.run() == "waiting for Claude (1)"
+    assert "claim" not in rig.board.verbs()[-3:] and rig.claude.calls == 1 and not rig.landed()
 
 
 def test_limits_without_a_reset_keep_waiting_for_as_long_as_it_takes(world):
