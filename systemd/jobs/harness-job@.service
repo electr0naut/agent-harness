@@ -11,7 +11,8 @@ Environment=HOME=/home/harness-job
 Environment=PATH=/home/harness-job/.local/bin:/usr/local/bin:/usr/bin:/bin
 # the CLI is a root-owned copy: it does not update itself
 Environment=DISABLE_AUTOUPDATER=1
-# the one Claude credential (D26-setup.md). Root-owned, mode 600: systemd reads it as root.
+# the one Claude credential (D26-setup.md). root:harness-job, mode 0440: only that user (and root)
+# can read it, and it cannot change it.
 EnvironmentFile=/etc/harness-job/claude.env
 # the time cap (this CLI has no turn cap)
 TimeoutStartSec=2h

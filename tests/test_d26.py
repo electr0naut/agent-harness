@@ -266,6 +266,67 @@ def test_a_job_gets_the_branch_as_a_bundle_and_it_is_removed_afterwards(tmp_path
 
 
 @needs_ssh
+def test_the_bundle_holds_the_review_branch_and_nothing_else(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    git(w.origin, "checkout", "-q", "-b", "other-branch")
+    other = w.commit("only-elsewhere.txt", "not for jobs")
+    git(w.origin, "checkout", "-q", BRANCH)
+    w.job(JOB)
+    w.pass_()
+    bundle = str(w.spool / "queue" / f"{JOB}.bundle")
+    heads = git(w.origin, "bundle", "list-heads", bundle).split()
+    assert heads[1:] == [decisions.REF]
+    clone = tmp_path / "all"
+    subprocess.run(["git", "clone", "-q", "--mirror", bundle, str(clone)], check=True)
+    missing = subprocess.run(
+        ["git", "-C", str(clone), "cat-file", "-e", other], capture_output=True, check=False
+    )
+    assert missing.returncode != 0
+
+
+def test_a_spool_a_container_can_see_is_refused(tmp_path):
+    (tmp_path / "mounted").mkdir()
+    inside = jobs.Settings("docs/jobs", tmp_path / "mounted" / "spool")
+    for mounts in ([], [str(tmp_path / "mounted")], [str(tmp_path)]):
+        with pytest.raises(HarnessError):
+            jobs.check_out_of_reach(inside, mounts)
+    (tmp_path / "link").symlink_to(tmp_path / "mounted")
+    linked = jobs.Settings("j", tmp_path / "link" / "spool")
+    with pytest.raises(HarnessError):  # reached through a link all the same
+        jobs.check_out_of_reach(linked, [str(tmp_path / "mounted")])
+    jobs.check_out_of_reach(inside, ["/srv/hermes/data", "/srv/lab"])
+
+
+def test_the_runner_checks_that_before_it_queues_anything():
+    src = (TOP / "src" / "harness" / "reviewer.py").read_text()
+    body = src[src.index("def queue_jobs(") : src.index("_PASS_ERRORS =")]
+    assert 0 < body.index("jobs.check_out_of_reach(") < body.index("jobs.queue_pass(")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        f"../decisions/{JOB}.md", f"{JOB}/../x.md", f"{JOB}-a/b.md", f"../{JOB}.md",
+        f"/etc/{JOB}.md", f"{JOB}.md/..", f"{JOB}.md\n", f"{JOB}-x y.md",
+    ],
+)  # fmt: skip
+def test_no_name_can_leave_the_reports_folder(name):
+    assert jobs.report_name_problem(JOB, name)
+
+
+@needs_ssh
+def test_another_jobs_report_cannot_be_touched(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.commit("docs/reports/J-20261128-2.md", "the other job's\n")
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {"J-20261128-2.md": "overwritten"})
+    end(w)
+    w.pass_()
+    assert published(w) == {}
+
+
+@needs_ssh
 def test_reports_are_published_only_after_the_job_ended_and_only_once(tmp_path):
     w = Jobs(tmp_path, on=False)
     w.job(JOB)

@@ -26,7 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import HarnessError, publish, signing, trusted
+from . import HarnessError, hostkit, publish, signing, trusted
 
 ID_RE = re.compile(r"J-(\d{8})-([1-9]\d{0,3})")
 MAX_BYTES = 64_000
@@ -96,6 +96,15 @@ def list_jobs(git, ref: str, folder: str) -> list[tuple[str, str, int]]:
         if kind == "blob" and mode == "100644" and path.endswith(".md") and ID_RE.fullmatch(stem):
             out.append((stem, path, int(size)))
     return sorted(out, key=lambda x: order(x[0]))
+
+
+def check_out_of_reach(s: Settings, mounts: list[str]) -> None:
+    """No worker container may read a job's files or its bundle (which holds the hidden tests), so
+    the spool must lie outside everything a container mounts. No recorded mounts: refused, since
+    nothing can then be shown."""
+    if not mounts:
+        raise HarnessError("no container mounts are recorded: the job spool is not shown private")
+    hostkit.check_not_mounted([s.spool], list(mounts))
 
 
 def queue_pass(

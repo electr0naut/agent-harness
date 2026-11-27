@@ -1189,6 +1189,7 @@ def queue_jobs(cfg: dict, s: decisions.Settings, bare: Path) -> None:
         wanted = jobs.settings(cfg)
         if wanted is None:
             return
+        jobs.check_out_of_reach(wanted, cfg.get("host", {}).get("container_mounts") or [])
         target = publish.Target(s.remote, s.branch, wanted.reports, s.pr, s.pr_repo)
         jobs.queue_pass(
             wanted, bare, decisions.REF, jobs.git_reader(bare), decisions.gh_poster(s),
