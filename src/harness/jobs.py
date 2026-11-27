@@ -12,7 +12,10 @@ Spool (made by the owner's setup; while it is not there, jobs are off):
 
     <spool>/queue/<id>, <id>.bundle   the runner: the commit to check out, and the branch
     <spool>/ledger/<id>.json          only the launcher writes it; the runner reads it
-    <spool>/outbox/<id>/              only the job writes it; **nothing in it is trusted**
+    <spool>/outbox/<id>/              the running job writes it
+    <spool>/sealed/<id>/              the launcher moves it here when the job has ended; no job can
+                                      write it. Reports are read from here, and **nothing in it is
+                                      trusted**
 """
 
 from __future__ import annotations
@@ -32,6 +35,9 @@ ID_RE = re.compile(r"J-(\d{8})-([1-9]\d{0,3})")
 MAX_BYTES = 64_000
 MAX_REPORT_BYTES = 200_000
 MAX_REPORTS = 10
+# a report goes to GitHub, and a job can read its Claude token and its deploy key
+CREDENTIAL_MARKS = ("sk-ant-", "PRIVATE KEY-----")
+RAN = ("finished", "failed", "interrupted")  # ledger states of a job whose reports are read
 
 
 @dataclass(frozen=True)
@@ -50,7 +56,7 @@ def settings(cfg: dict) -> Settings | None:
         s = Settings(str(t["dir"]).strip("/"), Path(t["spool"]), str(t["reports"]).strip("/"))
     except (KeyError, TypeError) as exc:
         raise HarnessError(f"[jobs] config is incomplete: {exc!r}") from exc
-    made = all((s.spool / n).is_dir() for n in ("queue", "ledger", "outbox"))
+    made = all((s.spool / n).is_dir() for n in ("queue", "ledger", "outbox", "sealed"))
     return s if made else None
 
 
@@ -173,7 +179,13 @@ def queue_pass(
                 say(f"{job_id} started at {_one_line(record.get('started_at'))}")
             else:
                 # only now: while a job runs, its outbox is still being written
-                reports = _publish_reports(s, job_id, git, ref, target, root)
+                # nothing for a job that was refused or never started, or that this runner did not
+                # queue: whatever is in a folder of that name was not made by it
+                reports = (
+                    _publish_reports(s, job_id, git, ref, target, root)
+                    if status in RAN and "queued" in mine
+                    else "no report is read: the job did not run"
+                )
                 (s.spool / "queue" / f"{job_id}.bundle").unlink(missing_ok=True)
                 say(
                     f"{job_id} ended: {_one_line(status)}, result "
@@ -191,6 +203,10 @@ def _bundle(git: Callable[..., str], ref: str, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def holds_credential(text: str) -> bool:
+    return any(mark in text for mark in CREDENTIAL_MARKS)
+
+
 def report_name_problem(job_id: str, name: str) -> str | None:
     if not re.fullmatch(re.escape(job_id) + r"(-[A-Za-z0-9._-]{1,80})?\.md", name):
         return "the name is not <job id>.md or <job id>-<words>.md"
@@ -206,7 +222,7 @@ def read_outbox(spool: Path, job_id: str) -> tuple[dict[str, str], list[str]]:
     following a link, and never read past the size limit."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        parent = os.open(spool / "outbox", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent = os.open(spool / "sealed", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
         raise HarnessError(f"the outbox cannot be opened: {exc.strerror}") from exc
     try:
@@ -228,6 +244,9 @@ def read_outbox(spool: Path, job_id: str) -> tuple[dict[str, str], list[str]]:
                 f"more than {MAX_REPORTS} entries: only the first {MAX_REPORTS} are read"
             )
         for name in names[:MAX_REPORTS]:
+            if holds_credential(name):  # a refusal is published too: the name is not repeated
+                refused.append("a file whose name looks like it holds a credential")
+                continue
             why = report_name_problem(job_id, name)
             if why:
                 refused.append(f"{name[:100]!r}: {why}")
@@ -250,9 +269,14 @@ def read_outbox(spool: Path, job_id: str) -> tuple[dict[str, str], list[str]]:
                         refused.append(f"{name}: larger than {MAX_REPORT_BYTES} bytes")
                     else:
                         try:
-                            found[name] = data.decode("utf-8")
+                            text = data.decode("utf-8")
                         except UnicodeDecodeError:
                             refused.append(f"{name}: not UTF-8 text")
+                        else:
+                            if holds_credential(text):  # never the match: this line is published
+                                refused.append(f"{name}: it looks like it holds a credential")
+                            else:
+                                found[name] = text
             finally:
                 os.close(fd)
     finally:

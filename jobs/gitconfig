@@ -1,0 +1,5 @@
+# D26: the job's git identity. Root-owned; it is the only per-user git config a job's git reads
+# when it starts (GIT_CONFIG_GLOBAL).
+[user]
+	name = harness-job
+	email = harness-job@localhost

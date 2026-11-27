@@ -11,6 +11,7 @@
     "deny": [
       "Bash(sudo *)", "Bash(su *)", "Bash(docker *)", "Bash(ssh *)", "Bash(scp *)",
       "Bash(systemctl *)", "Bash(crontab *)", "Bash(gh *)", "Bash(claude *)",
+      "Bash(env*)", "Bash(printenv*)",
       "Read(**/.env*)", "Read(**/*.pem)", "Read(**/*.key)", "Read(**/.ssh/**)",
       "Read(**/.claude/**)", "Read(**/.config/gh/**)", "Read(**/.git-credentials)",
       "WebFetch", "WebSearch", "Agent", "Skill", "RemoteTrigger", "CronCreate", "CronDelete",

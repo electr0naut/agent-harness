@@ -7,6 +7,11 @@ It takes the oldest queued job that has no ledger entry, **writes the entry befo
 which runs as the job user, waits for it, and records how it ended. One job at a time. The ledger
 folder is root's: the job user cannot write it.
 
+All jobs are one user, so what one job leaves must not become another's. A job whose work folder or
+outbox **already exists** is refused: only another job could have made it. And when a job has ended
+(its processes are gone with its unit) its outbox is **moved to `sealed/`**, which no job can write:
+a later job cannot add to or change reports that are still waiting to be published.
+
 From the queue it takes a file name that must be a job id, and the first 41 bytes of a plain file
 that must be a commit sha. Nothing else.
 """
@@ -22,6 +27,7 @@ import tempfile
 import time
 
 SPOOL = "/var/lib/harness-jobs"
+WORK = "/home/harness-job/jobs"
 ID_RE = re.compile(r"J-(\d{8})-([1-9]\d{0,3})")
 UNIT = "harness-job@{}.service"
 
@@ -63,12 +69,34 @@ def read_commit(path):
     return text
 
 
+def seal(spool, job):
+    """Move the ended job's outbox out of every job's reach. Whatever is there is moved as it is
+    (a link too: the reader refuses what is not a plain folder)."""
+    source, target = os.path.join(spool, "outbox", job), os.path.join(spool, "sealed", job)
+    if os.path.lexists(source) and not os.path.lexists(target):
+        os.rename(source, target)
+
+
+def prepared(spool, work, job):
+    """The folders this job would use that already exist, in words; "" when there are none."""
+    found = [
+        what
+        for what, path in (
+            ("its work folder", os.path.join(work, job)),
+            ("its outbox", os.path.join(spool, "outbox", job)),
+            ("its sealed outbox", os.path.join(spool, "sealed", job)),
+        )
+        if os.path.lexists(path)
+    ]
+    return ", ".join(found)
+
+
 def run(argv):
     p = subprocess.run(argv, capture_output=True, text=True, check=False)
     return p.returncode, p.stdout
 
 
-def dispatch(spool=SPOOL, systemctl=run, say=print):
+def dispatch(spool=SPOOL, systemctl=run, say=print, work=WORK):
     queue, ledger = os.path.join(spool, "queue"), os.path.join(spool, "ledger")
     with open(os.path.join(ledger, ".lock"), "a") as lock:
         try:
@@ -91,6 +119,7 @@ def dispatch(spool=SPOOL, systemctl=run, say=print):
             ):  # fmt: skip
                 say(f"{job} is still running")
                 return 0
+            seal(spool, job)  # before the end is recorded: the runner reads it from there
             record.update(state="interrupted", ended_at=now(), result="unknown", exit=None)
             save(os.path.join(ledger, name), record)
         waiting = sorted(
@@ -107,6 +136,13 @@ def dispatch(spool=SPOOL, systemctl=run, say=print):
                 claim(path, {"state": "refused", "started_at": now(), "ended_at": now(),
                              "result": f"bad queue entry: {exc}", "exit": None})  # fmt: skip
                 continue
+            already = prepared(spool, work, job)
+            if already:
+                claim(path, {"state": "refused", "started_at": now(), "ended_at": now(),
+                             "result": f"already there before the job ran: {already}",
+                             "exit": None})  # fmt: skip
+                say(f"{job}: refused, {already} already there")
+                continue
             record = {"state": "started", "commit": commit, "started_at": now()}
             if not claim(path, record):
                 continue
@@ -117,6 +153,7 @@ def dispatch(spool=SPOOL, systemctl=run, say=print):
             )[1]
             props = dict(x.split("=", 1) for x in shown.split() if "=" in x)
             ok = code == 0 and props.get("Result") == "success"
+            seal(spool, job)  # before the end is recorded, and before any later job can start
             record.update(
                 state="finished" if ok else "failed", ended_at=now(),
                 result=props.get("Result", "unknown"), exit=props.get("ExecMainStatus"),

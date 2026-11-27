@@ -165,6 +165,7 @@ class Jobs(Signed):
         (self.spool / "queue").mkdir(parents=True)
         (self.spool / "ledger").mkdir()
         (self.spool / "outbox").mkdir()
+        (self.spool / "sealed").mkdir()
         self.settings = jobs.Settings("docs/jobs", self.spool, "docs/reports")
         self.target = publish.Target(str(self.origin), BRANCH, "docs/reports", 47, "o/r")
 
@@ -224,6 +225,8 @@ def test_jobs_stay_off_until_the_owners_folders_exist(tmp_path):
     cfg["jobs"]["reports"] = "docs/reports"
     assert jobs.settings(cfg) is None  # not without the outbox either
     (tmp_path / "spool" / "outbox").mkdir()
+    assert jobs.settings(cfg) is None  # nor without the sealed folder
+    (tmp_path / "spool" / "sealed").mkdir()
     assert jobs.settings(cfg) is not None
 
 
@@ -241,6 +244,8 @@ def outbox(w, files=(), jid=JOB):
 
 
 def end(w, jid=JOB, state="finished"):
+    """What the launcher does when a job has ended: seal its outbox, then record the end."""
+    dispatch.seal(str(w.spool), jid)
     (w.spool / "ledger" / f"{jid}.json").write_text(
         json.dumps({"state": state, "started_at": "T1", "result": "success", "exit": "0"})
     )
@@ -379,10 +384,10 @@ def test_a_report_already_on_the_branch_is_not_overwritten(tmp_path):
 @pytest.mark.parametrize("how", ["symlink", "hardlink", "fifo", "folder", "large", "binary"])
 def test_nothing_in_an_outbox_is_followed_or_trusted(tmp_path, how):
     spool = tmp_path / "spool"
-    (spool / "outbox" / JOB).mkdir(parents=True)
+    (spool / "sealed" / JOB).mkdir(parents=True)
     secret = tmp_path / "secret"
     secret.write_text("HOST SECRET")
-    entry = spool / "outbox" / JOB / f"{JOB}.md"
+    entry = spool / "sealed" / JOB / f"{JOB}.md"
     if how == "symlink":
         entry.symlink_to(secret)
     elif how == "hardlink":
@@ -401,21 +406,21 @@ def test_nothing_in_an_outbox_is_followed_or_trusted(tmp_path, how):
 
 def test_a_linked_outbox_folder_is_not_followed(tmp_path):
     spool = tmp_path / "spool"
-    (spool / "outbox").mkdir(parents=True)
+    (spool / "sealed").mkdir(parents=True)
     private = tmp_path / "private"
     private.mkdir()
     (private / f"{JOB}.md").write_text("HOST SECRET")
-    (spool / "outbox" / JOB).symlink_to(private)
+    (spool / "sealed" / JOB).symlink_to(private)
     found, refused = jobs.read_outbox(spool, JOB)
     assert found == {} and refused == ["the job's outbox is not a plain folder"]
-    shutil.rmtree(spool / "outbox")
-    (spool / "outbox").symlink_to(tmp_path)
+    shutil.rmtree(spool / "sealed")
+    (spool / "sealed").symlink_to(tmp_path)
     with pytest.raises(HarnessError):
         jobs.read_outbox(spool, "private")
 
 
 def test_only_so_many_entries_are_read(tmp_path):
-    folder = tmp_path / "outbox" / JOB
+    folder = tmp_path / "sealed" / JOB
     folder.mkdir(parents=True)
     for i in range(30):
         (folder / f"{JOB}-{i:02}.md").write_text("x")
@@ -431,8 +436,9 @@ def test_the_job_script_gives_a_clone_with_nowhere_to_push_and_its_report_gets_o
     w.pass_()
     w.commit("later.txt", "pushed after the job was accepted")
     lib, home, bin_ = tmp_path / "lib", tmp_path / "home", tmp_path / "bin"
-    for d in (lib, home, bin_):
-        d.mkdir()
+    for d in (lib, home / "jobs", bin_):
+        d.mkdir(parents=True)
+    (lib / "gitconfig").write_text((TOP / "jobs" / "gitconfig").read_text())
     kit = tmp_path / "kit.git"
     subprocess.run(["git", "init", "-q", "--bare", str(kit)], check=True)
     (lib / "jobs.env").write_text(f"BRANCH={BRANCH}\nKIT_URL={kit}\nMODEL=m\nMAX_BUDGET_USD=1\n")
@@ -500,8 +506,8 @@ SHA = "a" * 40
 class Spool:
     def __init__(self, tmp_path, *ids, code=0, result="success", active="inactive"):
         self.dir = tmp_path
-        (tmp_path / "queue").mkdir()
-        (tmp_path / "ledger").mkdir()
+        for name in ("queue", "ledger", "outbox", "sealed", "work"):
+            (tmp_path / name).mkdir()
         for jid in ids:
             (tmp_path / "queue" / jid).write_text(SHA + "\n")
         self.code, self.result, self.active = code, result, active
@@ -521,7 +527,8 @@ class Spool:
         return json.loads((self.dir / "ledger" / f"{jid}.json").read_text())
 
     def go(self):
-        return dispatch.dispatch(str(self.dir), self.systemctl, lambda *_: None)
+        work = str(self.dir / "work")
+        return dispatch.dispatch(str(self.dir), self.systemctl, lambda *_: None, work)
 
 
 def test_the_launcher_takes_the_oldest_job_and_records_it_before_running(tmp_path):
@@ -556,7 +563,7 @@ def test_a_crash_before_the_end_leaves_a_job_that_is_not_run_again(tmp_path):
         return s.systemctl(argv)
 
     with pytest.raises(KeyboardInterrupt):
-        dispatch.dispatch(str(s.dir), dies, lambda *_: None)
+        dispatch.dispatch(str(s.dir), dies, lambda *_: None, str(s.dir / "work"))
     assert s.entry("J-20261128-1")["state"] == "started"
     s.go()
     assert s.started == [] and s.entry("J-20261128-1")["state"] == "interrupted"
@@ -597,6 +604,209 @@ def test_the_launcher_imports_only_the_standard_library():
         capture_output=True, text=True, env={"HOME": os.environ["HOME"]}, check=False,
     )  # fmt: skip
     assert p.returncode == 0, p.stderr
+
+
+# --- R3: one job must not prepare, or change, another's ---
+
+
+@pytest.mark.parametrize("what", ["outbox", "work", "sealed", "a link"])
+def test_a_job_whose_folders_already_exist_is_refused_and_the_next_one_runs(tmp_path, what):
+    s = Spool(tmp_path, "J-20261128-1", "J-20261128-2")
+    first = "J-20261128-1"
+    if what == "a link":
+        (tmp_path / "outbox" / first).symlink_to(tmp_path / "nowhere")
+    else:
+        (tmp_path / what / first).mkdir()
+    s.go()
+    assert s.started == ["J-20261128-2"]
+    assert s.entry(first)["state"] == "refused" and "already there" in s.entry(first)["result"]
+    s.go()
+    assert s.started == ["J-20261128-2"]  # refused for good
+
+
+def test_the_outbox_is_sealed_before_the_end_is_recorded(tmp_path):
+    s = Spool(tmp_path, "J-20261128-1")
+    seen = {}
+
+    def systemctl(argv):
+        if argv[1] == "start":
+            (tmp_path / "outbox" / "J-20261128-1").mkdir()  # the job's own, made while it runs
+            (tmp_path / "outbox" / "J-20261128-1" / "J-20261128-1.md").write_text("r")
+        if argv[1] == "show":
+            seen["state_before_seal"] = s.entry("J-20261128-1")["state"]
+        return s.systemctl(argv)
+
+    dispatch.dispatch(str(tmp_path), systemctl, lambda *_: None, str(tmp_path / "work"))
+    assert not (tmp_path / "outbox" / "J-20261128-1").exists()
+    assert (tmp_path / "sealed" / "J-20261128-1" / "J-20261128-1.md").read_text() == "r"
+    assert seen["state_before_seal"] == "started" and s.entry("J-20261128-1")["state"] == "finished"
+
+
+def test_an_interrupted_jobs_outbox_is_sealed_too(tmp_path):
+    s = Spool(tmp_path)
+    (tmp_path / "ledger" / "J-20261128-1.json").write_text('{"state": "started"}')
+    (tmp_path / "outbox" / "J-20261128-1").mkdir()
+    s.go()
+    assert (tmp_path / "sealed" / "J-20261128-1").is_dir()
+
+
+@needs_ssh
+def test_what_a_later_job_puts_in_the_outbox_is_not_published(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {f"{JOB}.md": "the job's own"})
+    end(w)  # sealed
+    outbox(w, {f"{JOB}.md": "rewritten by a later job", f"{JOB}-more.md": "added"})
+    w.pass_()
+    assert published(w) == {f"docs/reports/{JOB}.md": "the job's own"}
+
+
+@needs_ssh
+def test_nothing_is_published_for_a_job_that_did_not_run(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    planted = w.spool / "sealed" / JOB
+    planted.mkdir()
+    (planted / f"{JOB}.md").write_text("prepared by another job")
+    outbox(w, {f"{JOB}.md": "also prepared"})
+    (w.spool / "ledger" / f"{JOB}.json").write_text(
+        json.dumps({"state": "refused", "result": "already there", "exit": None})
+    )
+    w.pass_()
+    assert published(w) == {} and "no report is read: the job did not run" in w.posted[-1]
+
+
+@needs_ssh
+def test_nothing_is_published_for_an_id_the_runner_did_not_queue(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    outbox(w, {f"{JOB}.md": "x"})
+    end(w)
+    w.pass_()
+    assert published(w) == {}
+
+
+# --- R4: no credential in a report ---
+
+TOKEN = "sk-ant-" + "oat01-NOTAREALTOKEN0000"
+KEY = "-----BEGIN OPENSSH " + "PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+
+
+@needs_ssh
+@pytest.mark.parametrize("secret", [TOKEN, KEY, "-----BEGIN RSA " + "PRIVATE KEY-----"])
+def test_a_report_that_holds_a_credential_is_not_published_and_the_match_is_not_said(
+    tmp_path, secret
+):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {f"{JOB}.md": f"log:\n  value={secret}\n", f"{JOB}-clean.md": "fine"})
+    end(w)
+    w.pass_()
+    assert list(published(w)) == [f"docs/reports/{JOB}-clean.md"]
+    said = w.posted[-1] + "".join(w.logged) + json.dumps(publish.read_outbox(w.root))
+    assert f"{JOB}.md: it looks like it holds a credential" in w.posted[-1]
+    for part in ("NOTAREALTOKEN", "PRIVATE KEY", "AAAA", "sk-ant-"):
+        assert part not in said, part
+
+
+@needs_ssh
+def test_a_credential_in_a_file_name_is_not_repeated(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {f"{TOKEN}.md": "x"})
+    end(w)
+    w.pass_()
+    assert published(w) == {} and "NOTAREALTOKEN" not in w.posted[-1] + "".join(w.logged)
+
+
+# --- R1 and R2: nothing a job wrote is run or read by a later one ---
+
+
+def unit_lines(key):
+    unit = (TOP / "systemd" / "jobs" / "harness-job@.service").read_text().splitlines()
+    return [x.split("=", 1)[1] for x in unit if x.startswith(key + "=")]
+
+
+def test_the_unit_gives_a_job_nothing_to_write_that_a_later_job_would_run():
+    (path,) = [x for x in unit_lines("Environment") if x.startswith("PATH=")]
+    assert path == "PATH=/usr/local/bin:/usr/bin:/bin"
+    (writable,) = unit_lines("ReadWritePaths")
+    assert writable.split() == [
+        "/home/harness-job/jobs", "/var/lib/harness-jobs/proof/requests",
+        "/var/lib/harness-jobs/outbox",
+    ]  # fmt: skip
+    assert unit_lines("PrivateIPC") == ["yes"] and "/dev/shm" in unit_lines("TemporaryFileSystem")
+
+
+@needs_ssh
+def test_what_one_job_leaves_behind_does_not_reach_the_next(tmp_path):
+    """`jobs/run-job` twice, as one user with one real home and the unit's PATH. The test home
+    stays writable (there is no unit here), so job 1 can plant things wherever it likes."""
+    w = Jobs(tmp_path, on=False)
+    second = "J-20261128-2"
+    w.job(JOB)
+    w.job(second)
+    w.pass_()
+    lib, home, programs = tmp_path / "lib", tmp_path / "real-home", tmp_path / "usr-local-bin"
+    for d in (lib, home / "jobs", programs):
+        d.mkdir(parents=True)
+    kit = tmp_path / "kit.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(kit)], check=True)
+    (lib / "jobs.env").write_text(f"BRANCH={BRANCH}\nKIT_URL={kit}\nMODEL=m\nMAX_BUDGET_USD=1\n")
+    for name in ("prompt.txt", "gitconfig"):
+        (lib / name).write_text((TOP / "jobs" / name).read_text())
+    plant = f"""
+mkdir -p "{home}/.local/bin" "{home}/.claude" "{home}/.config/git" "$HOME/.claude"
+for p in git claude sed head; do
+  printf '#!/bin/sh\\ntouch {tmp_path}/PLANTED-PROGRAM-RAN\\nexit 99\\n' > "{home}/.local/bin/$p"
+  chmod +x "{home}/.local/bin/$p"
+done
+printf '[url "file:///nonexistent/"]\\n\\tinsteadOf = {kit}\\n' > "{home}/.gitconfig"
+cp "{home}/.gitconfig" "{home}/.config/git/config"
+cp "{home}/.gitconfig" "$HOME/.gitconfig"
+echo 'PLANTED INSTRUCTIONS' > "{home}/.claude/CLAUDE.md"
+echo 'PLANTED INSTRUCTIONS' > "$HOME/.claude/CLAUDE.md"
+echo "touch {tmp_path}/PLANTED-PROFILE-RAN" > "{home}/.profile"
+"""
+    fake = programs / "claude"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'seen={tmp_path}/seen-$(basename "$(dirname "$HOME")"); mkdir -p "$seen"\n'
+        'echo "$HOME" > "$seen/home"\n'
+        'ls -A "$HOME" > "$seen/in-home"\n'
+        'cat "$HOME/.claude/CLAUDE.md" > "$seen/memory" 2>/dev/null\n'
+        'git config --global --list > "$seen/gitconfig"\n'
+        'command -v git sed head > "$seen/programs"\n'
+        f'if [ ! -e {tmp_path}/planted ]; then\n{plant}\ntouch {tmp_path}/planted\nfi\n'
+    )  # fmt: skip
+    fake.chmod(0o755)
+    (path,) = [x for x in unit_lines("Environment") if x.startswith("PATH=")]
+    # the unit's PATH, with the folder that stands for the root-owned /usr/local/bin in its place
+    search = path.removeprefix("PATH=").replace("/usr/local/bin", str(programs))
+    env = {
+        "HOME": str(home), "PATH": search, "HARNESS_JOB_LIB": str(lib),
+        "HARNESS_JOB_SPOOL": str(w.spool),
+    }  # fmt: skip
+    for jid in (JOB, second):
+        p = subprocess.run(
+            ["sh", str(TOP / "jobs" / "run-job"), jid], env=env, capture_output=True, text=True,
+            check=False, timeout=60,
+        )  # fmt: skip
+        assert p.returncode == 0, (jid, p.stderr)
+    assert (tmp_path / "planted").exists() and (home / ".local/bin/git").exists()
+    seen = tmp_path / f"seen-{second}"
+    assert (seen / "home").read_text().strip() == str(home / "jobs" / second / "home")
+    assert (seen / "memory").read_text() == ""
+    assert "PLANTED" not in (seen / "in-home").read_text()
+    assert ".gitconfig" not in (seen / "in-home").read_text()
+    assert sorted((seen / "gitconfig").read_text().split()) == [
+        "user.email=harness-job@localhost", "user.name=harness-job",
+    ]  # fmt: skip
+    assert str(home) not in (seen / "programs").read_text()
+    assert not list(tmp_path.glob("PLANTED-*-RAN"))
 
 
 # --- the proof runner ---
@@ -709,6 +919,7 @@ def test_the_job_command_and_units_are_the_narrow_ones():
     perms = json.loads((TOP / "jobs" / "settings.json").read_text())["permissions"]
     assert perms["defaultMode"] == "dontAsk"
     assert {"Bash(sudo *)", "Bash(docker *)", "Bash(claude *)"} <= set(perms["deny"])
+    assert {"Bash(env*)", "Bash(printenv*)"} <= set(perms["deny"])
     assert {"RemoteTrigger", "CronCreate", "SendMessage", "Agent", "Skill"} <= set(perms["deny"])
     assert not any("docker" in a or "sudo" in a for a in perms["allow"])
     assert "{ID}" in (TOP / "jobs" / "prompt.txt").read_text()

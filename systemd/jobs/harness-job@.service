@@ -8,7 +8,8 @@ User=harness-job
 Group=harness-job
 ExecStart=/usr/local/lib/harness-jobs/run-job %i
 Environment=HOME=/home/harness-job
-Environment=PATH=/home/harness-job/.local/bin:/usr/local/bin:/usr/bin:/bin
+# nothing a job can write is on it: a job must not replace a program a later job runs
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 # the CLI is a root-owned copy: it does not update itself
 Environment=DISABLE_AUTOUPDATER=1
 # the one Claude credential (D26-setup.md). root:harness-job, mode 0440: only that user (and root)
@@ -26,5 +27,10 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-ReadWritePaths=/home/harness-job /var/lib/harness-jobs/proof/requests /var/lib/harness-jobs/outbox
+# **not the home:** what a job leaves there (git, ssh, shell or CLI files) would act on the next
+# one. SSH still reads ~/.ssh, which no job can write. /dev is outside ProtectSystem, so shared
+# memory and IPC are made private too.
+PrivateIPC=yes
+TemporaryFileSystem=/dev/shm
+ReadWritePaths=/home/harness-job/jobs /var/lib/harness-jobs/proof/requests /var/lib/harness-jobs/outbox
 InaccessiblePaths=-/home/ubay -/run/docker.sock -/var/run/docker.sock -/srv -/var/lib/docker

@@ -11,9 +11,17 @@ SPOOL=${HARNESS_JOB_SPOOL:-/var/lib/harness-jobs}
 case "$ID" in J-????????-*) ;; *) echo "not a job id: $ID" >&2; exit 64 ;; esac
 COMMIT=$(head -c 40 "$SPOOL/queue/$ID")
 case "$COMMIT" in *[!0-9a-f]*|"") echo "not a commit sha" >&2; exit 64 ;; esac
-WORK="$HOME/jobs/$ID"
-mkdir -p "$HOME/jobs"
+WORK="$HOME/jobs/$ID"   # HOME here is the unit's: the job user's real one, read-only to the job
 mkdir "$WORK"   # fails if it exists
+# Nothing an earlier job wrote may be run, or read as instructions, by this one: every per-user
+# folder (the CLI's state and memory, git, caches, shell files) starts empty, inside this job's
+# own folder. SSH does not follow HOME: it reads the real ~/.ssh, which jobs cannot write.
+export HOME="$WORK/home"
+mkdir "$HOME"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state" UV_CACHE_DIR="$HOME/.cache/uv"
+export GIT_CONFIG_GLOBAL="$LIB/gitconfig"
+unset CLAUDE_CONFIG_DIR
 # the review branch, from the runner's bundle: no credential, and no remote to push to. The job
 # reads its file, RULES.md and HANDOFF.md as they were when the runner accepted the job.
 git clone -q --no-checkout "$SPOOL/queue/$ID.bundle" "$WORK/product-design"
