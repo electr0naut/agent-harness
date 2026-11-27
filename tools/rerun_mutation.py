@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None, docker: Docker = isolated.docker_run, bo
         return 2
     m = out["mutation"]
     shown = ("ran", "killed", "survived", "timeout", "no_tests", "unrun", "incomplete",
-             "source_text_tests_left_out", "skipped", "error")  # fmt: skip
+             "static_not_measured", "source_text_tests_left_out", "skipped", "error")  # fmt: skip
     print(json.dumps({**out, "mutation": {k: m[k] for k in shown if k in m}}, indent=1))
     return 1 if m.get("error") else 0
 

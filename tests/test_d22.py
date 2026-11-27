@@ -314,7 +314,8 @@ def test_the_rerun_gives_the_gates_result_for_the_same_range(tmp_path, monkeypat
     (saved,) = records.load("SMP-1", "mutation-rerun", 0, w.root)
     again = saved["data"]["mutation"]
     keys = ("engine", "killed", "survived", "timeout", "no_tests", "unrun", "survivors",
-            "survivors_by_ac", "source_text_tests_left_out", "incomplete")  # fmt: skip
+            "survivors_by_ac", "static_not_measured",
+            "source_text_tests_left_out", "incomplete")  # fmt: skip
     assert {k: again[k] for k in keys} == {k: from_gate[k] for k in keys}
     assert saved["data"]["base"] == w.base and saved["data"]["head"] == w.head
     assert snapshot(w) == before  # no repository changed

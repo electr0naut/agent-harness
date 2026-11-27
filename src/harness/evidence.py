@@ -156,10 +156,15 @@ def ticket_report(ctx, entry: dict) -> tuple[str, str]:
         f" lint {gate.get('lint', {}).get('passed')}; pass_to_pass "
         f"{gate.get('pass_to_pass', {}).get('passed')}"
     )
+    static = (  # D23; absent from older gate records and from mutmut
+        f", static (not measured) {mut['static_not_measured']}"
+        if "static_not_measured" in mut
+        else ""
+    )
     mutation_line = (
         f"- Mutation ({mut.get('engine')}): killed {mut.get('killed')}, survived "
         f"{mut.get('survived')}, timeout {mut.get('timeout')}, no tests {mut.get('no_tests')}, "
-        f"unrun {mut.get('unrun')}; incomplete: {mut.get('incomplete')}; error: "
+        f"unrun {mut.get('unrun')}{static}; incomplete: {mut.get('incomplete')}; error: "
         f"{_clean(mut.get('error'), 300)}"
     )
     md = f"""# {key}: evidence

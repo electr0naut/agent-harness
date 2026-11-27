@@ -279,6 +279,21 @@ def set_aside(wt: Path, names: list[str]) -> Iterator[None]:
                 shutil.move(kept, original)
 
 
+# Stryker runs a "hybrid" static mutant (code run once at import that some test also loads) against
+# only the tests that loaded it, even when others would kill it. So with this on, a static mutant
+# that "survived" has not been measured (D23). Off would run every test per static mutant: untimed.
+IGNORE_STATIC = True
+
+
+def summary(counts: dict) -> str:
+    """The counts in words, for whoever reads the gate report."""
+    return (
+        f"killed {counts['killed']}, survived {counts['survived']}, timeout {counts['timeout']}, "
+        f"no tests {counts['no_tests']}, unrun {counts['unrun']}, "
+        f"static (not measured) {counts['static_not_measured']}"
+    )
+
+
 def run_stryker(
     cfg: dict,
     wt: Path,
@@ -318,7 +333,7 @@ def run_stryker(
                 # must stay off: when on, Stryker adds `// @ts-nocheck` to every copied JS file,
                 # so a test that compares committed bytes fails the unmutated run (FXL-8)
                 "disableTypeChecks": False,
-                "ignoreStatic": True,
+                "ignoreStatic": IGNORE_STATIC,
             }
         )  # fmt: skip
     )
@@ -347,7 +362,8 @@ def run_stryker(
         for f, info in data.get("testFiles", {}).items()
         for t in info.get("tests", [])
     }
-    counts = {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0, "unrun": 0}
+    counts = {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0, "unrun": 0,
+              "static_not_measured": 0}  # fmt: skip
     survivors = []
     limit = int(m.get("max_survivors_listed", 30))
     for f, info in sorted(data.get("files", {}).items()):
@@ -365,6 +381,8 @@ def run_stryker(
                 counts["no_tests"] += 1
             elif st == "Survived" and mu.get("testsCompleted") == 0 and mu.get("coveredBy"):
                 counts["unrun"] += 1  # the engine ran no test for it: unknown, not "survived"
+            elif st == "Survived" and IGNORE_STATIC and mu.get("static") is True:
+                counts["static_not_measured"] += 1  # D23: not a survivor, and not listed as one
             elif st == "Survived":
                 counts["survived"] += 1
                 if len(survivors) < limit:
@@ -392,6 +410,7 @@ def run_stryker(
         **left_out,
         "ran": True, "engine": "stryker", "incomplete": incomplete, "warning": warning,
         "seconds": round(time.monotonic() - started, 1), **counts, "survivors": survivors,
+        "summary": summary(counts),
         "survivors_by_ac": {a: v for a, v in per_ac.items() if v},
         "uncovered_survivors": [s["mutant"] for s in survivors if not s["tests"]],
         "blocking": False,
