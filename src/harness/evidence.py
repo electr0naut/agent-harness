@@ -6,7 +6,7 @@ import json
 import subprocess
 import time
 
-from . import HarnessError, fixloop, publish, records, trusted
+from . import HarnessError, publish, records, trusted
 from .gates import GIT_SAFE
 
 _USAGE = (
@@ -68,6 +68,8 @@ def _proofs(review: dict) -> str:
 
 
 def _passes(key: str, base: str | None, root) -> str:
+    from . import fixloop  # imported here: fixloop imports the loader, which imports pipeline
+
     entries = fixloop.attempt_entries(key, base, root)
     return "; ".join(f"pass {e['retry']} ({e['trigger']})" for e in entries) or "no fix pass"
 

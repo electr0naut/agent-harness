@@ -90,7 +90,7 @@ def runner_failed(send: Send, tail: str, root: Path | None = None) -> bool:
     state = _read(root)
     if state.get("runner_alerted"):
         return False
-    send("🛑 harness runner failed. Last journal lines:\n" + redact(tail)[-1500:])
+    send("harness runner failed. Last journal lines:\n" + redact(tail)[-1500:])
     _write(state | {"runner_alerted": True}, root)
     return True
 
