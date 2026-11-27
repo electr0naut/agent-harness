@@ -78,6 +78,19 @@ other_lab_cmd = ""
 # The proving test runs inside the container as `hermes`, never on the host.
 prove_cmd = "docker exec --user hermes --workdir {cwd} hermes /srv/lab/agent-harness/.venv-container/bin/python -m pytest -q {{id}} --junitxml={xml}"
 
+# D27 part 2: while Claude is at its usage limit, one Hermes profile answers the review's Claude
+# steps (src/harness/fallback.py says when, and when not). Off until the profile exists: exactly
+# this model, no fallback_providers, tools.tool_search.enabled off.
+[review.fallback]
+enabled = false
+profile = "reviewer-fallback"
+model = "qwen4-max"
+switch_after_minutes = 60
+max_calls_per_card = 12
+timeout_s = 900
+pack_max_chars = 200000
+author_profiles = ["triage", "planner", "implementer", "reviewer"]
+
 [budget]
 ticket_max_usd = 8.0
 eval_max_usd = 40.0

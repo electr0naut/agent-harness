@@ -31,6 +31,7 @@ from . import (
     claude_wait,
     copies,
     decisions,
+    fallback,
     fixloop,
     hostkit,
     jobs,
@@ -617,8 +618,13 @@ class Runner:
         code_root: Path | None = None,
         send: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.time,
+        second: fallback.Second | None = None,
     ):
         self.trusted_root = trusted_root
+        # D27 part 2: `second` reviews when Claude is at its limit; `second_since` is set while
+        # it does (the time Claude's limit began), and `second_pack` holds the sources it reads
+        self.second, self.second_since, self.second_pack = second, None, ""
+        self.second_tried, self.second_authors = False, []
         self.send, self.clock = send, clock
         self.events: list[str] = []  # D27: what STATE.md's "what changed" should say
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
@@ -637,7 +643,10 @@ class Runner:
         budget: float | None = None,
     ):
         """One Claude call. `budget` (the spec pass only) replaces the per-call limit for this call;
-        the card's overall budget still applies."""
+        the card's overall budget still applies. On the fallback (D27 part 2) the same question
+        goes to the second model, with the sources in place of the file tool, and costs nothing."""
+        if self.second_since is not None:
+            return self.second.call(fallback.NO_TOOLS + prompt + self.second_pack, schema)
         cap = float(self.cfg.get("review", {}).get("max_usd_per_card", 3.0))
         per_call = budget or float(self.cfg.get("claude", {}).get("max_usd_per_call", 0.75))
         if self.cost + per_call > cap:
@@ -795,14 +804,27 @@ class Runner:
                 f"example `{c.get('id_example', 'tests/test_money.py::test_add')}`), not just its "  # noqa: E501
                 f"title. Finding: {json.dumps(f)}"
             )
+            written = self.second_since is not None  # the host writes the second model's test
+            if written:
+                schema = fallback.proof_schema(schema)
+                prompt += fallback.PROVE_NOTE
             res = self._claude(prompt, schema, scratch, tools)
             validate(res, schema)
+            test_source = res.pop("test_source", "")
             if res["could_not_prove_because"] or not res["test_id"]:
                 return none(res, "the prover could not write a failing test")
             tid, tfile = res["test_id"], res["test_file"]
             sep = self.cfg["commands"].get("id_sep", "::")
             if tid.startswith("-") or tid.split(sep)[0] != tfile:
                 return none(res, "test_id does not belong to test_file")
+            if written:
+                new = safe_rel_path(scratch, tfile, globs)
+                if new is None or new.exists() or new.is_symlink() or not test_source.strip():
+                    return none(res, "test_file is not one new file on a test path, or is empty")
+                try:
+                    write_nofollow(scratch, tfile, test_source)
+                except OSError as exc:
+                    return none(res, f"could not write the test safely: {exc.strerror}")
             with worktree(self.tr, self.sha, prove_dir, deps_dir(self.cfg)) as clean:
                 src = safe_rel_path(scratch, tfile, globs)
                 dest = safe_rel_path(clean, tfile, globs)
@@ -876,6 +898,18 @@ class Runner:
         return {k: used[k] for k in ("commit", "design_sha256", "hidden_files")}
 
     # --- the whole review of one card ---
+    def tier(self, key: str) -> dict:
+        base = self.base
+        return risk.classify(
+            self.cfg,
+            changed_paths(self.tr, base, self.sha),
+            risk.read_labels(self.trusted_root).get(key, []),
+            changed_line_count(self.tr, base, self.sha),
+            touched_base_tests(
+                self.tr, base, self.sha, self.cfg.get("commands", {}).get("test_globs", ["tests/*"])
+            ),
+        )
+
     def review(self, key: str, run_dir: Path) -> dict:
         self.repo, self.head, base = read_run_files(
             run_dir, key, self.kit, self.default_repo, tuple(repos.registry(self.base_cfg))
@@ -930,15 +964,7 @@ class Runner:
             found["findings"], self.cfg, changed_lines(self.tr, base, self.sha)
         )
         refutations, proofs, skipped = {}, {}, []
-        tier = risk.classify(
-            self.cfg,
-            changed_paths(self.tr, base, self.sha),
-            risk.read_labels(self.trusted_root).get(key, []),
-            changed_line_count(self.tr, base, self.sha),
-            touched_base_tests(
-                self.tr, base, self.sha, self.cfg.get("commands", {}).get("test_globs", ["tests/*"])
-            ),
-        )
+        tier = self.tier(key)
         skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))
         for f in [] if skip_refute else kept:
             try:
@@ -979,10 +1005,70 @@ class Runner:
             },
             "cost_usd": round(self.cost, 4),
         }
+        if self.second_since is not None:  # D27 part 2: said wherever the review is shown
+            report["reviewer"] = {
+                "fallback_model": self.second.settings.model,
+                "claude_limited_since": self.second_since,
+                "authors_models": self.second_authors,
+            }
         for name in ("findings", "refutations", "proofs"):
             (run_dir / f"{name}.json").write_text(json.dumps({name: report[name]}, indent=2) + "\n")
         (run_dir / "review.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
+
+    # --- D27 part 2: the review on the second model ---
+
+    def second_refusal(self, cid: str, key: str, limit: claude_wait.ClaudeLimit) -> str | None:
+        """Why this limit does not move the review to the second model, or None when it does."""
+        if self.second is None or not self.second.settings.enabled:
+            return "off"
+        s = self.second.settings
+        if (claude_wait.read(self.trusted_root).get(cid) or {}).get("second_tried"):
+            return "a fallback review was already tried during this wait"
+        if not fallback.should_switch(limit.resets_at, self.clock(), s):
+            return f"Claude's limit resets within {int(s.switch_after_s // 60)} minutes"
+        tier = self.tier(key)
+        if tier["tier"] == "high":
+            return f"a high-tier ticket waits for Claude ({tier['reason']})"
+        why = fallback.profile_refusal(s, self.second.profiles([s.profile]))
+        if why:
+            return why
+        mine = [e for e in pipeline.read_registry(self.trusted_root) if e["key"] == key]
+        used = self.second.used(float(mine[-1]["loaded_at"])) if mine else None
+        self.second_authors = sorted((used or {}).get("models", []))
+        return fallback.independence_refusal(s, used)
+
+    def review_on_second(self, cid: str, key: str, limit: claude_wait.ClaudeLimit) -> dict:
+        """The whole review again, every Claude step on the second model. Raises `limit` again
+        when the switch is refused or the second model fails: the card then waits as in part 1."""
+        try:
+            why = self.second_refusal(cid, key, limit)
+        except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            why = f"the checks before the switch failed: {exc}"
+        if why == "off":
+            raise limit
+        if why is None:
+            self.second_tried = True
+            old = claude_wait.read(self.trusted_root).get(cid) or {}
+            # what Claude was paid before it stopped stays in the review's cost
+            self.second_since = float(old.get("since", self.clock()))
+            try:
+                self.second_pack = fallback.source_pack(
+                    lambda *a: _git(self.tr, *a),
+                    self.sha,
+                    lambda n: any(
+                        risk.matches(n, g)
+                        for g in self.cfg.get("review", {}).get("diff_exclude", [])
+                    ),
+                    self.second.settings.pack_max_chars,
+                )
+                return self.review(key, self.kit / "work" / "runs" / key)
+            except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                why = f"the fallback review failed: {exc}"
+            finally:
+                self.second_since, self.second_pack = None, ""
+        self.events.append(f"{key}: not reviewed on the fallback model: {why}")
+        raise limit
 
     # --- D27: waiting for Claude ---
 
@@ -1185,7 +1271,10 @@ class Runner:
 
         threading.Thread(target=beat, daemon=True).start()
         try:
-            report = self.review(key, self.kit / "work" / "runs" / key)
+            try:
+                report = self.review(key, self.kit / "work" / "runs" / key)
+            except claude_wait.ClaudeLimit as exc:
+                report = self.review_on_second(cid, key, exc)  # or the same limit again
         except (RunFileError, specs.SpecInputError, copies.CopyError, fixloop.StillBroken) as exc:
             stop.set()
             self._forget_wait(cid)
@@ -1194,10 +1283,10 @@ class Runner:
         except claude_wait.ClaudeLimit as exc:
             stop.set()
             old = claude_wait.read(self.trusted_root).get(cid)
-            return self._park(
-                cid, key,
-                claude_wait.after_limit(old, key, self.clock(), exc.resets_at, str(exc)),
-            )  # fmt: skip
+            step = claude_wait.after_limit(old, key, self.clock(), exc.resets_at, str(exc))
+            if self.second_tried:
+                step.wait["second_tried"] = True  # one fallback review per wait, no more
+            return self._park(cid, key, step)
         except claude_wait.ClaudeFault as exc:
             stop.set()
             old = claude_wait.read(self.trusted_root).get(cid)
@@ -1223,7 +1312,9 @@ class Runner:
             f"{key}: {len(d['blocking'])} proven, {len(d['blocking_unproven'])} blocking-unproven, "
             f"{len(d['notes'])} notes, {len(report['skipped_budget'])} skipped for budget; "
             f"${report['cost_usd']}"
-        )
+        ) + fallback.said(report)
+        if "reviewer" in report:
+            self.events.append(f"{key}:{fallback.said(report)}")
         if (
             d["blocking"]
             and not d["blocking_unproven"]
@@ -1346,6 +1437,16 @@ def make_claude(cfg: dict) -> Claude:
         return data["structured_output"], float(data.get("total_cost_usd", 0.0))
 
     return call
+
+
+def make_second(cfg: dict) -> fallback.Second | None:
+    s = fallback.settings(cfg)
+    if not s.enabled:
+        return None
+    call = fallback.make_call(
+        s, fallback.hermes_ask(s), fallback.hermes_check(s), parse_json_objects, validate
+    )
+    return fallback.Second(s, call, fallback.hermes_used(s), statefile.profile_models)
 
 
 def apply_decisions(cfg: dict) -> list[str]:
@@ -1484,6 +1585,7 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
             Path(args.repo),
             code_root=CODE_ROOT,
             send=alert.configured_send(cfg),
+            second=make_second(cfg),
         )
         out = main_pass(runner)
         if ctx is not None:

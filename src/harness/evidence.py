@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import HarnessError, acceptance, publish, records, trusted
+from . import HarnessError, acceptance, fallback, publish, records, trusted
 from .gates import GIT_SAFE
 
 _USAGE = (
@@ -124,7 +124,8 @@ def ticket_report(ctx, entry: dict) -> tuple[str, str]:
         for s in mut.get("survivors", [])[:12]
     )
     earlier = "".join(
-        f"\n### review {n} (cost ${r.get('cost_usd')}, decision {r.get('decision')})\n"
+        f"\n### review {n} (cost ${r.get('cost_usd')}, decision {r.get('decision')})"
+        f"{fallback.said(r)}\n"
         f"{_findings(r, 200)}\n{_proofs(r)}\n"
         for n, r in enumerate(reviews[:-1], 1)
     )
@@ -194,7 +195,7 @@ Claude on the review(s): **${claude:.4f}**.
 
 ## Reviews that led to a fix pass{earlier or " (none)"}
 
-## Findings and proofs (final review)
+## Findings and proofs (final review){fallback.said(review)}
 Findings:
 {_findings(review, 160)}
 
@@ -354,7 +355,8 @@ def block_report(ctx, entry: dict, info: dict) -> str:
     if reviews:
         r = reviews[-1]["data"]
         parts.append(
-            f"## Latest review (cost ${r.get('cost_usd')}, decision {r.get('decision')})\n"
+            f"## Latest review (cost ${r.get('cost_usd')}, decision {r.get('decision')})"
+            f"{fallback.said(r)}\n"
             f"{_findings(r, 300)}\n{_proofs(r)}"
         )
     from . import fixloop
