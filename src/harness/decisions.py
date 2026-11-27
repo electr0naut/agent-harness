@@ -443,6 +443,7 @@ def run_pass(
     for did, path, size in list_files(bare, s):
         if did in state:
             continue
+        wrote = signing.describe(bare, REF, path)  # D26: shown with every decision
         try:
             # before the file is even parsed, so that an unsigned one can neither act nor
             # (by being deferred) hold the later ones back
@@ -467,9 +468,14 @@ def run_pass(
                 status, text = "applied", applier.apply(decision)
             except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 status, text = "rejected", str(exc)
-        state[did] = {"status": status, "result": text, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        state[did] = {
+            "status": status, "result": text, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **wrote,
+        }  # fmt: skip
         write_state(state, root)
-        line = f"{status} {did}: {_safe(text, limit)}"
+        line = (
+            f"{status} {did}: {_safe(text, limit)} [commit {wrote['commit'][:12]}, "
+            f"{wrote['committed_at']}, signature: {wrote['signature']}]"
+        )
         log(f"decision {line}")
         done.append((did, line))
         try:

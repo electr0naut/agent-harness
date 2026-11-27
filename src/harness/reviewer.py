@@ -1189,9 +1189,10 @@ def queue_jobs(cfg: dict, s: decisions.Settings, bare: Path) -> None:
         wanted = jobs.settings(cfg)
         if wanted is None:
             return
+        target = publish.Target(s.remote, s.branch, wanted.reports, s.pr, s.pr_repo)
         jobs.queue_pass(
             wanted, bare, decisions.REF, jobs.git_reader(bare), decisions.gh_poster(s),
-            signing.required(),
+            signing.required(), target,
         )  # fmt: skip
     except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"jobs skipped: {exc}", file=sys.stderr)

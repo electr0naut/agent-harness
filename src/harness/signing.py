@@ -63,6 +63,27 @@ def _blob_id(bare: Path, rev: str, path: str) -> bytes | None:
     return p.stdout.strip() if p.returncode == 0 else None
 
 
+def describe(bare: Path, ref: str, path: str, signers: Path | None = None) -> dict:
+    """Which commit gave `path` its content, when, and what its signature is. For the record and
+    the comment, whether or not signing is required: a decision nobody expected should stand out."""
+    signers = signers or SIGNERS
+    found = _git(bare, "rev-list", "-1", ref, "--", f":(literal){path}")
+    commit = found.stdout.decode().strip()
+    if found.returncode != 0 or not commit:
+        return {"commit": "unknown", "committed_at": "unknown", "signature": "unknown"}
+    when = _git(bare, "log", "-1", "--format=%cI", commit).stdout.decode().strip()
+    header = _git(bare, "cat-file", "commit", commit).stdout.split(b"\n\n", 1)[0]
+    if b"\ngpgsig" not in header:
+        signature = "none"
+    elif not signers.is_file() or not signers.read_text().strip():
+        signature = "present, not checked (no key list)"
+    elif why_not_signed(bare, ref, path, Required(signers)) is None:
+        signature = "by a listed key"
+    else:
+        signature = "NOT by a listed key"
+    return {"commit": commit, "committed_at": when, "signature": signature}
+
+
 def why_not_signed(bare: Path, ref: str, path: str, need: Required) -> str | None:
     """None when the commit that gave `path` its content at `ref` carries a listed key's SSH
     signature; else why not, in words."""

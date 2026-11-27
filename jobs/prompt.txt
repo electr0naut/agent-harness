@@ -8,7 +8,10 @@ You are running one job, in a new session, without a person watching. The job id
    the live harness. To run the harness's tests, ask the proof runner: push your branch, then create
    an empty file named with the 40-character commit sha in /var/lib/harness-jobs/proof/requests/,
    and wait for /var/lib/harness-jobs/proof/results/<sha>.txt.
-4. Write docs/agent-harness/reports/{ID}.md. Update HANDOFF.md only if a later job must know
-   something that changed. Commit, push, and stop.
+4. You cannot push to the product-design repository, and nothing you change in that clone leaves
+   this machine. Write your report to /var/lib/harness-jobs/outbox/{ID}/{ID}.md (further files:
+   {ID}-<words>.md, never with "review" in the name). The runner publishes them when you stop. If a
+   later job must know that something changed, say so in the report under "For HANDOFF.md".
+   Kit work: push your branch to agent-harness, never master. Then stop.
 5. If a step is refused, or needs something in RULES.md section 3, do not work around it: say so in
-   the report, push it, and stop.
+   the report, and stop.

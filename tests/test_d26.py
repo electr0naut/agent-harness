@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from test_d15 import BRANCH, FOLDER, World, git
 
-from harness import HarnessError, decisions, jobs, proofrun, signing
+from harness import HarnessError, decisions, jobs, proofrun, publish, signing
 
 TOP = Path(__file__).parent.parent
 spec = importlib.util.spec_from_file_location("job_dispatch", TOP / "jobs" / "dispatch.py")
@@ -164,7 +164,9 @@ class Jobs(Signed):
         self.spool = tmp_path / "spool"
         (self.spool / "queue").mkdir(parents=True)
         (self.spool / "ledger").mkdir()
-        self.settings = jobs.Settings("docs/jobs", self.spool)
+        (self.spool / "outbox").mkdir()
+        self.settings = jobs.Settings("docs/jobs", self.spool, "docs/reports")
+        self.target = publish.Target(str(self.origin), BRANCH, "docs/reports", 47, "o/r")
 
     def job(self, jid, key=None, text="do it\n"):
         return self.commit(f"docs/jobs/{jid}.md", text, key)
@@ -173,11 +175,12 @@ class Jobs(Signed):
         bare = decisions.fetch(self.s, self.root)
         jobs.queue_pass(
             self.settings, bare, decisions.REF, jobs.git_reader(bare), self.posted.append,
-            signing.required(), self.root, self.logged.append,
+            signing.required(), self.target, self.root, self.logged.append,
         )  # fmt: skip
 
     def queued(self):
-        return sorted(p.name for p in (self.spool / "queue").iterdir())
+        names = sorted(p.name for p in (self.spool / "queue").iterdir())
+        return [n for n in names if not n.endswith(".bundle")]
 
 
 @needs_ssh
@@ -208,15 +211,223 @@ def test_start_and_end_are_commented_once_each_from_the_ledger(tmp_path):
     entry.write_text(json.dumps({"state": "failed", "result": "timeout @x", "exit": "1"}))
     w.pass_()
     w.pass_()
-    assert w.posted[1:] == ["job J-20261128-1 ended: failed, result timeout (at)x, exit 1"]
+    assert w.posted[1:] == [
+        "job J-20261128-1 ended: failed, result timeout (at)x, exit 1; reports queued: none"
+    ]
 
 
 def test_jobs_stay_off_until_the_owners_folders_exist(tmp_path):
-    cfg = {"jobs": {"dir": "docs/jobs", "spool": str(tmp_path / "spool")}}
+    cfg = {"jobs": {"dir": "docs/jobs", "spool": str(tmp_path / "spool"), "reports": "docs/r"}}
     assert jobs.settings(cfg) is None and jobs.settings({}) is None
     (tmp_path / "spool" / "queue").mkdir(parents=True)
     (tmp_path / "spool" / "ledger").mkdir()
+    cfg["jobs"]["reports"] = "docs/reports"
+    assert jobs.settings(cfg) is None  # not without the outbox either
+    (tmp_path / "spool" / "outbox").mkdir()
     assert jobs.settings(cfg) is not None
+
+
+# --- no push to the review branch: a bundle in, an outbox out ---
+
+JOB = "J-20261128-1"
+
+
+def outbox(w, files=(), jid=JOB):
+    folder = w.spool / "outbox" / jid
+    folder.mkdir(exist_ok=True)
+    for name, text in dict(files).items():
+        (folder / name).write_text(text)
+    return folder
+
+
+def end(w, jid=JOB, state="finished"):
+    (w.spool / "ledger" / f"{jid}.json").write_text(
+        json.dumps({"state": state, "started_at": "T1", "result": "success", "exit": "0"})
+    )
+
+
+def published(w):
+    items = publish.read_outbox(w.root)
+    return {} if not items else items[0]["files"]
+
+
+@needs_ssh
+def test_a_job_gets_the_branch_as_a_bundle_and_it_is_removed_afterwards(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    head = w.job(JOB)
+    w.pass_()
+    bundle = w.spool / "queue" / f"{JOB}.bundle"
+    clone = tmp_path / "from-bundle"
+    subprocess.run(["git", "clone", "-q", "--no-checkout", str(bundle), str(clone)], check=True)
+    assert git(clone, "cat-file", "-t", head) == "commit"
+    end(w)
+    w.pass_()
+    assert not bundle.exists()
+
+
+@needs_ssh
+def test_reports_are_published_only_after_the_job_ended_and_only_once(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {f"{JOB}.md": "report\n", f"{JOB}-logs.md": "more\n"})
+    (w.spool / "ledger" / f"{JOB}.json").write_text('{"state": "started", "started_at": "T"}')
+    w.pass_()
+    assert published(w) == {}  # still running: its outbox is still being written
+    end(w, state="failed")  # a failed job's report is wanted too
+    w.pass_()
+    assert published(w) == {
+        f"docs/reports/{JOB}-logs.md": "more\n", f"docs/reports/{JOB}.md": "report\n",
+    }  # fmt: skip
+    publish.write_outbox([], w.root)
+    w.pass_()
+    assert published(w) == {}
+
+
+@needs_ssh
+@pytest.mark.parametrize(
+    "name",
+    [
+        "D-20261128-1.json", "RULES.md", "HANDOFF.md", "FXL-18-landed-review.md",
+        f"{JOB}-review.md", f"{JOB}-Code-REVIEW2.md", "J-20261128-2.md", f"{JOB}.txt",
+        f"{JOB}0.md", f"x{JOB}.md",
+    ],
+)  # fmt: skip
+def test_a_job_cannot_write_a_decision_the_rules_or_anything_like_a_review(tmp_path, name):
+    w = Jobs(tmp_path, on=False)
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {name: "x"})
+    end(w)
+    w.pass_()
+    assert published(w) == {} and "refused" in w.posted[-1]
+
+
+@needs_ssh
+def test_a_report_already_on_the_branch_is_not_overwritten(tmp_path):
+    w = Jobs(tmp_path, on=False)
+    w.commit(f"docs/reports/{JOB}.md", "someone else's\n")
+    w.job(JOB)
+    w.pass_()
+    outbox(w, {f"{JOB}.md": "mine"})
+    end(w)
+    w.pass_()
+    assert published(w) == {} and "already on the branch" in w.posted[-1]
+
+
+@pytest.mark.parametrize("how", ["symlink", "hardlink", "fifo", "folder", "large", "binary"])
+def test_nothing_in_an_outbox_is_followed_or_trusted(tmp_path, how):
+    spool = tmp_path / "spool"
+    (spool / "outbox" / JOB).mkdir(parents=True)
+    secret = tmp_path / "secret"
+    secret.write_text("HOST SECRET")
+    entry = spool / "outbox" / JOB / f"{JOB}.md"
+    if how == "symlink":
+        entry.symlink_to(secret)
+    elif how == "hardlink":
+        os.link(secret, entry)
+    elif how == "fifo":
+        os.mkfifo(entry)  # opening it the plain way would hang
+    elif how == "folder":
+        entry.mkdir()
+    elif how == "large":
+        entry.write_text("x" * (jobs.MAX_REPORT_BYTES + 1))
+    else:
+        entry.write_bytes(b"\xff\xfe\x00")
+    found, refused = jobs.read_outbox(spool, JOB)
+    assert found == {} and len(refused) == 1
+
+
+def test_a_linked_outbox_folder_is_not_followed(tmp_path):
+    spool = tmp_path / "spool"
+    (spool / "outbox").mkdir(parents=True)
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / f"{JOB}.md").write_text("HOST SECRET")
+    (spool / "outbox" / JOB).symlink_to(private)
+    found, refused = jobs.read_outbox(spool, JOB)
+    assert found == {} and refused == ["the job's outbox is not a plain folder"]
+    shutil.rmtree(spool / "outbox")
+    (spool / "outbox").symlink_to(tmp_path)
+    with pytest.raises(HarnessError):
+        jobs.read_outbox(spool, "private")
+
+
+def test_only_so_many_entries_are_read(tmp_path):
+    folder = tmp_path / "outbox" / JOB
+    folder.mkdir(parents=True)
+    for i in range(30):
+        (folder / f"{JOB}-{i:02}.md").write_text("x")
+    found, refused = jobs.read_outbox(tmp_path, JOB)
+    assert len(found) == jobs.MAX_REPORTS and "only the first" in refused[0]
+
+
+@needs_ssh
+def test_the_job_script_gives_a_clone_with_nowhere_to_push_and_its_report_gets_out(tmp_path):
+    """`jobs/run-job` itself, with a stand-in for `claude`."""
+    w = Jobs(tmp_path, on=False)
+    accepted = w.job(JOB)
+    w.pass_()
+    w.commit("later.txt", "pushed after the job was accepted")
+    lib, home, bin_ = tmp_path / "lib", tmp_path / "home", tmp_path / "bin"
+    for d in (lib, home, bin_):
+        d.mkdir()
+    kit = tmp_path / "kit.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(kit)], check=True)
+    (lib / "jobs.env").write_text(f"BRANCH={BRANCH}\nKIT_URL={kit}\nMODEL=m\nMAX_BUDGET_USD=1\n")
+    (lib / "prompt.txt").write_text((TOP / "jobs" / "prompt.txt").read_text())
+    fake = bin_ / "claude"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > {tmp_path}/args\n'
+        f"git rev-parse HEAD > {tmp_path}/head\n"
+        f"git remote > {tmp_path}/remotes\n"
+        f"ls docs/jobs > {tmp_path}/seen\n"
+        f'echo done > "{w.spool}/outbox/{JOB}/{JOB}.md"\n'
+    )
+    fake.chmod(0o755)
+    env = {
+        "HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin", "HARNESS_JOB_LIB": str(lib),
+        "HARNESS_JOB_SPOOL": str(w.spool),
+    }  # fmt: skip
+    run = subprocess.run(
+        ["sh", str(TOP / "jobs" / "run-job"), JOB], env=env, capture_output=True, text=True,
+        check=False, timeout=60,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    assert (tmp_path / "head").read_text().strip() == accepted
+    assert (tmp_path / "remotes").read_text() == ""
+    assert f"{JOB}.md" in (tmp_path / "seen").read_text()
+    args = (tmp_path / "args").read_text()
+    assert "dontAsk" in args and "--strict-mcp-config" in args and f"job id is {JOB}." in args
+    again = subprocess.run(
+        ["sh", str(TOP / "jobs" / "run-job"), JOB], env=env, capture_output=True, check=False
+    )
+    assert again.returncode != 0  # a job folder is never reused
+    end(w)
+    w.pass_()
+    assert published(w) == {f"docs/reports/{JOB}.md": "done\n"}
+
+
+# --- (i): which commit wrote each decision ---
+
+
+@needs_ssh
+def test_each_decision_shows_its_commit_time_and_signature(tmp_path):
+    w = Signed(tmp_path, on=False)
+    w.decision("D-20261127-1")
+    w.decision("D-20261127-2", w.reviewer)
+    w.decision("D-20261127-3", w.other)
+    lines = w.run()
+    shas = git(w.origin, "log", "--format=%H", "--reverse").split()[-3:]
+    for line, sha, said in zip(lines, shas, ["none", "by a listed key", "NOT by a listed key"],
+                               strict=True):  # fmt: skip
+        assert f"[commit {sha[:12]}, 20" in line and line.endswith(f"signature: {said}]"), line
+    state = decisions.read_state(w.root)["D-20261127-2"]
+    assert state["commit"] == shas[1] and state["signature"] == "by a listed key"
+    signing.SIGNERS.unlink()
+    w.decision("D-20261127-4", w.reviewer)
+    assert w.run()[0].endswith("signature: present, not checked (no key list)]")
 
 
 # --- the launcher ---

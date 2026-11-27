@@ -188,6 +188,7 @@ overlay = "eval/fix-lens/harness.fixlens.toml"
 [jobs]
 dir = "docs/agent-harness/jobs"
 spool = "/var/lib/harness-jobs"
+reports = "docs/agent-harness/reports"
 
 [proof]
 spool = "/var/lib/harness-jobs"

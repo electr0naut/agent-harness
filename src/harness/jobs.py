@@ -1,11 +1,18 @@
-"""D26: the runner's side of one-shot jobs. It queues job files from the published branch and posts
-what happened to each. It never runs one: the root-owned launcher (`jobs/dispatch.py`) does, and
-only it writes the ledger.
+"""D26: the runner's side of one-shot jobs. It queues job files from the published branch, posts
+what happened to each, and publishes the reports a job leaves. It never runs one: the root-owned
+launcher (`jobs/dispatch.py`) does, and only it writes the ledger.
+
+**A job has no push to the review repository** (D26-signing-review, iii). It gets the branch as a
+git bundle made from the runner's host-only mirror, and writes reports into its outbox folder. After
+the job has ended, the runner copies from there to the branch only new `.md` files under the
+reports folder whose names start with the job's id and do not contain "review" (a file so named is
+what the reviewing session's instructions look like). Never a decision, a job file or the rules.
 
 Spool (made by the owner's setup; while it is not there, jobs are off):
 
-    <spool>/queue/<id>    written here by the runner: the commit to check out, 40 hex
-    <spool>/ledger/<id>.json    written only by the launcher; the runner reads it
+    <spool>/queue/<id>, <id>.bundle   the runner: the commit to check out, and the branch
+    <spool>/ledger/<id>.json          only the launcher writes it; the runner reads it
+    <spool>/outbox/<id>/              only the job writes it; **nothing in it is trusted**
 """
 
 from __future__ import annotations
@@ -13,21 +20,25 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import HarnessError, signing, trusted
+from . import HarnessError, publish, signing, trusted
 
 ID_RE = re.compile(r"J-(\d{8})-([1-9]\d{0,3})")
 MAX_BYTES = 64_000
+MAX_REPORT_BYTES = 200_000
+MAX_REPORTS = 10
 
 
 @dataclass(frozen=True)
 class Settings:
     folder: str  # job files on the published branch
     spool: Path
+    reports: str = "docs/agent-harness/reports"  # the one folder a job's files can reach
 
 
 def settings(cfg: dict) -> Settings | None:
@@ -36,10 +47,11 @@ def settings(cfg: dict) -> Settings | None:
     if not t:
         return None
     try:
-        s = Settings(str(t["dir"]).strip("/"), Path(t["spool"]))
+        s = Settings(str(t["dir"]).strip("/"), Path(t["spool"]), str(t["reports"]).strip("/"))
     except (KeyError, TypeError) as exc:
         raise HarnessError(f"[jobs] config is incomplete: {exc!r}") from exc
-    return s if (s.spool / "queue").is_dir() and (s.spool / "ledger").is_dir() else None
+    made = all((s.spool / n).is_dir() for n in ("queue", "ledger", "outbox"))
+    return s if made else None
 
 
 def state_path(root: Path | None = None) -> Path:
@@ -93,6 +105,7 @@ def queue_pass(
     git: Callable[..., str],
     post: Callable[[str], None],
     need: signing.Required | None,
+    target: publish.Target,
     root: Path | None = None,
     log: Callable[[str], None] = print,
 ) -> None:
@@ -125,6 +138,7 @@ def queue_pass(
         # recorded before it is queued: a crash may lose a job, but never queues it twice
         state[job_id] = {"queued": head}
         _write(state_path(root), json.dumps(state, indent=1))
+        _bundle(git, ref, s.spool / "queue" / f"{job_id}.bundle")  # before the id: it is complete
         _write(s.spool / "queue" / job_id, head + "\n")
         log(f"job {job_id} queued at {head[:12]}")
 
@@ -144,15 +158,114 @@ def queue_pass(
         for stage in stages:
             if stage in told:
                 continue
-            told.append(stage)
+            told.append(stage)  # saved first: a crash loses a comment, it never repeats one
             _write(state_path(root), json.dumps(state, indent=1))
             if stage == "started":
                 say(f"{job_id} started at {_one_line(record.get('started_at'))}")
             else:
+                # only now: while a job runs, its outbox is still being written
+                reports = _publish_reports(s, job_id, git, ref, target, root)
+                (s.spool / "queue" / f"{job_id}.bundle").unlink(missing_ok=True)
                 say(
                     f"{job_id} ended: {_one_line(status)}, result "
-                    f"{_one_line(record.get('result'))}, exit {_one_line(record.get('exit'))}"
+                    f"{_one_line(record.get('result'))}, exit {_one_line(record.get('exit'))}; "
+                    f"{reports}"
                 )
+
+
+def _bundle(git: Callable[..., str], ref: str, path: Path) -> None:
+    """The published branch as one read-only file: the job needs no access to this host's mirror
+    and no credential for the repository."""
+    tmp = path.with_name(f".new-{path.name}")
+    git("bundle", "create", "-q", str(tmp), ref)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def report_name_problem(job_id: str, name: str) -> str | None:
+    if not re.fullmatch(re.escape(job_id) + r"(-[A-Za-z0-9._-]{1,80})?\.md", name):
+        return "the name is not <job id>.md or <job id>-<words>.md"
+    if "review" in name.lower():
+        return "a job cannot write a file named like a review"
+    return None
+
+
+def read_outbox(spool: Path, job_id: str) -> tuple[dict[str, str], list[str]]:
+    """({file name: text}, [refusals]) of what the job left. The job wrote everything here, and
+    what is read is published: so nothing is followed. Each entry must be a plain file with a
+    single name, owned by whoever owns the job's folder, opened inside that folder without
+    following a link, and never read past the size limit."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        parent = os.open(spool / "outbox", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise HarnessError(f"the outbox cannot be opened: {exc.strerror}") from exc
+    try:
+        try:
+            folder = os.open(job_id, flags | os.O_DIRECTORY, dir_fd=parent)
+        except FileNotFoundError:
+            return {}, []
+        except OSError:
+            return {}, ["the job's outbox is not a plain folder"]
+    finally:
+        os.close(parent)
+    found: dict[str, str] = {}
+    refused: list[str] = []
+    try:
+        owner = os.fstat(folder).st_uid
+        names = sorted(os.listdir(folder))
+        if len(names) > MAX_REPORTS:
+            refused.append(
+                f"more than {MAX_REPORTS} entries: only the first {MAX_REPORTS} are read"
+            )
+        for name in names[:MAX_REPORTS]:
+            why = report_name_problem(job_id, name)
+            if why:
+                refused.append(f"{name[:100]!r}: {why}")
+                continue
+            try:
+                fd = os.open(name, flags, dir_fd=folder)
+            except OSError:
+                refused.append(f"{name}: not a plain file")
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    refused.append(f"{name}: not a plain file")
+                elif info.st_nlink != 1 or info.st_uid != owner:
+                    refused.append(f"{name}: it has another name or another owner")
+                else:
+                    with os.fdopen(os.dup(fd), "rb") as fh:
+                        data = fh.read(MAX_REPORT_BYTES + 1)
+                    if len(data) > MAX_REPORT_BYTES:
+                        refused.append(f"{name}: larger than {MAX_REPORT_BYTES} bytes")
+                    else:
+                        try:
+                            found[name] = data.decode("utf-8")
+                        except UnicodeDecodeError:
+                            refused.append(f"{name}: not UTF-8 text")
+            finally:
+                os.close(fd)
+    finally:
+        os.close(folder)
+    return found, refused
+
+
+def _publish_reports(
+    s: Settings, job_id: str, git, ref: str, target: publish.Target, root: Path | None
+) -> str:
+    found, refused = read_outbox(s.spool, job_id)
+    files = {}
+    for name, text in found.items():
+        path = f"{s.reports}/{name}"
+        if git("ls-tree", "--name-only", ref, "--", f":(literal){path}").strip():
+            refused.append(f"{name}: a report of that name is already on the branch")
+        else:
+            files[path] = text
+    if files:
+        publish.enqueue(target, f"job-{job_id}", files, f"job {job_id}: reports", None, root=root)
+    said = f"reports queued: {', '.join(p.rsplit('/', 1)[-1] for p in files) or 'none'}"
+    return said + (f"; refused: {'; '.join(_one_line(r) for r in refused)}" if refused else "")
 
 
 def _one_line(value) -> str:
