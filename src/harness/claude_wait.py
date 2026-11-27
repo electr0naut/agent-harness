@@ -19,6 +19,11 @@ searched: a model may well write about usage limits.
 **Anything else that fails is a fault:** one automatic retry after 5 minutes, then the block of old.
 
 The waits are kept on the host, where no worker can write them.
+
+**The board** (tried on the real `hermes kanban`): `schedule` parks a ready or running card and
+refuses an already scheduled or a blocked one; `unblock` returns a scheduled card to ready;
+`block` refuses a scheduled card. So a refused park can end as a block, and a refused unpark
+cannot: that one is said once, and tried again on every pass.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ RESET_MARGIN_S = 60
 MAX_RESET_AHEAD_S = 8 * 24 * 3600  # a weekly window, and a day: later than that is not believed
 FAULT_DELAY_S = 5 * 60
 LONG_WAIT_S = 6 * 3600
+BOARD_TRIES = 3  # a park or unpark the board refuses: this pass and the next two
 
 OUR_OWN_CAPS = ("error_max_budget_usd", "error_max_turns")
 LIMIT_TEXT = re.compile(
@@ -193,9 +199,10 @@ def when(at: float) -> str:
 
 
 def describe(wait: dict) -> str:
+    stuck = "; due, but the board refuses to unpark it" if wait.get("unpark_alerted") else ""
     if wait.get("kind") == "limit":
         return (
             f"waiting for Claude's usage limit since {when(wait['since'])}, "
-            f"next try {when(wait['next_try'])}"
+            f"next try {when(wait['next_try'])}{stuck}"
         )
-    return f"retrying once after a Claude fault, at {when(wait['next_try'])}"
+    return f"retrying once after a Claude fault, at {when(wait['next_try'])}{stuck}"

@@ -1013,6 +1013,19 @@ class Runner:
                 self.events.append(f"{wait['key']}: the wait for Claude ended (card {status})")
                 changed = True
                 continue
+            if wait.get("park_failures"):  # an earlier park was refused: that comes first
+                changed = True
+                error = None if status == "scheduled" else self._try_park(cid, wait)
+                if error is None:
+                    del wait["park_failures"]
+                    self.events.append(f"{wait['key']}: the review is {claude_wait.describe(wait)}")
+                    status = "scheduled"
+                else:
+                    if self._park_failed(cid, wait, error):
+                        del waits[cid]
+                    else:
+                        blocked_until[cid] = wait
+                    continue
             if (
                 wait["kind"] == "limit"
                 and not wait["alerted_long"]
@@ -1027,12 +1040,78 @@ class Runner:
             if now < wait["next_try"]:
                 blocked_until[cid] = wait
                 if status == "ready":
-                    self.kanban(["schedule", cid, claude_wait.describe(wait)])
-            elif status == "scheduled":
-                self.kanban(["unblock", cid])
+                    error = self._try_park(cid, wait)
+                    if error is not None:
+                        changed = True
+                        self._park_failed(cid, wait, error)  # the first of its tries
+            elif status == "scheduled" and not self._unpark(cid, wait):
+                blocked_until[cid] = wait
+                changed = True
         if changed:
             claude_wait.write(waits, self.trusted_root)
         return blocked_until
+
+    def _status(self, cid: str) -> str | None:
+        """The card's status now, or None when the board cannot say."""
+        try:
+            cards = json.loads(self.kanban(["list", "--assignee", "reviewer", "--json"]))
+        except (HarnessError, OSError, ValueError):
+            return None
+        return next((c.get("status") for c in cards if c.get("id") == cid), None)
+
+    def _try_park(self, cid: str, wait: dict) -> str | None:
+        """None when the card is parked, else the board's error."""
+        try:
+            self.kanban(["schedule", cid, f"{wait['key']}: {claude_wait.describe(wait)}"])
+        except (HarnessError, OSError) as exc:
+            # it may have taken and only the answer failed; a second `schedule` is refused
+            return None if self._status(cid) == "scheduled" else str(exc)
+        return None
+
+    def _park_failed(self, cid: str, wait: dict, error: str) -> bool:
+        """Count a refused park. After the last try: the transient block of old. True when the
+        card is blocked and the wait is over. Never raises, so the rest of the pass still runs."""
+        wait["park_failures"] = wait.get("park_failures", 0) + 1
+        print(f"{wait['key']}: park {wait['park_failures']} failed: {error}", file=sys.stderr)
+        if wait["park_failures"] < claude_wait.BOARD_TRIES:
+            return False
+        reason = f"reviewer runner failed: could not park the card: {error} ({wait['why']})"
+        try:
+            self.kanban(["block", cid, "--kind", "transient", reason])
+        except (HarnessError, OSError) as exc:
+            if self._status(cid) != "blocked":
+                if not wait.get("block_alerted"):
+                    wait["block_alerted"] = True
+                    self._alert(
+                        f"{wait['key']}: the board refuses both to park and to block the review "
+                        f"card {cid}: {exc}"
+                    )
+                return False
+        self.events.append(f"{wait['key']}: blocked, because the card could not be parked")
+        return True
+
+    def _unpark(self, cid: str, wait: dict) -> bool:
+        """True when the due card is ready again. A scheduled card cannot be blocked, so a
+        refused unpark is said once and tried again on every pass."""
+        try:
+            self.kanban(["unblock", cid])
+        except (HarnessError, OSError) as exc:
+            if self._status(cid) != "ready":
+                wait["unpark_failures"] = wait.get("unpark_failures", 0) + 1
+                print(f"{wait['key']}: unpark failed: {exc}", file=sys.stderr)
+                due = wait["unpark_failures"] >= claude_wait.BOARD_TRIES
+                if due and not wait.get("unpark_alerted"):
+                    wait["unpark_alerted"] = True
+                    said = (
+                        f"{wait['key']}: the review is due, but the board refuses to unpark card "
+                        f"{cid}, which stays scheduled: {exc}"
+                    )
+                    self.events.append(said)
+                    self._alert(said)
+                return False
+        wait.pop("unpark_failures", None)
+        wait.pop("unpark_alerted", None)
+        return True
 
     def _forget_wait(self, cid: str) -> None:
         waits = claude_wait.read(self.trusted_root)
@@ -1052,13 +1131,17 @@ class Runner:
         seen.pop(cid, None)  # waiting is not a failed attempt
         save_attempts(self.kit, seen)
         said = f"{key}: the review is {claude_wait.describe(step.wait)}"
-        self.kanban(["schedule", cid, said])
+        step.wait.pop("park_failures", None)
+        error = self._try_park(cid, step.wait)
+        if error is not None:
+            self._park_failed(cid, step.wait, error)
+            claude_wait.write(waits, self.trusted_root)
         # every time, so that STATE.md never shows a "next try" that has passed
         self.events.append(said)
         if step.started and step.wait["kind"] == "limit":
             self._alert(said)  # one when a wait starts, not one per try
         print(f"{said} ({step.wait['why']})")
-        return f"waiting {cid}"
+        return f"waiting {cid}" if error is None else f"park failed {cid}"
 
     def run_once(self) -> str:
         waiting = self.tend_waits()

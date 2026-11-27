@@ -214,10 +214,18 @@ def test_a_reset_that_cannot_be_right_is_not_believed(reset):
 
 
 class Board(FakeKanban):
-    """One reviewer card with a real status, and the rules of `schedule` and `unblock`."""
+    """One reviewer card with a real status, and what the real `hermes kanban` allows from it.
+    `refuse[verb] = n`: the next n such calls fail and change nothing. `deaf[verb] = n`: the
+    next n take effect and then report a failure."""
+
+    ALLOWED = {
+        "claim": ("ready",), "schedule": ("ready", "running", "todo"),
+        "unblock": ("scheduled", "blocked"), "block": ("ready", "running", "todo"),
+    }  # fmt: skip
 
     def __init__(self):
         super().__init__([])
+        self.refuse, self.deaf = {}, {}
         self.card = {"id": "t_9", "title": "PRC-1 · reviewer", "status": "ready"}
 
     def __call__(self, args):
@@ -229,7 +237,16 @@ class Board(FakeKanban):
         change = {"claim": "running", "schedule": "scheduled", "unblock": "ready",
                   "block": "blocked", "complete": "done"}.get(verb)  # fmt: skip
         if change:
+            if self.refuse.get(verb):
+                self.refuse[verb] -= 1
+                raise HarnessError(f"kanban {verb} failed (1): refused for the test")
+            allowed = self.ALLOWED.get(verb)
+            if allowed and self.card["status"] not in allowed:
+                raise HarnessError(f"kanban {verb} failed (1): cannot {verb} t_9")
             self.card["status"] = change
+            if self.deaf.get(verb):
+                self.deaf[verb] -= 1
+                raise HarnessError(f"kanban {verb} failed (1): the answer was lost")
         return ""
 
     def verbs(self):
@@ -431,20 +448,20 @@ def test_a_wait_is_forgotten_when_someone_else_moves_the_card(world, status):
     assert rig.waits() == {} and not rig.landed()
 
 
-def test_if_the_card_cannot_be_parked_the_pass_fails_and_nothing_lands(world):
+def test_the_wait_is_recorded_before_the_card_is_parked(world):
     rig = Rig(world, LIMIT)
     real = rig.board.__class__.__call__
 
-    def broken(args):
+    def dies_at_the_park(args):
         if args[0] == "schedule":
-            raise HarnessError("kanban schedule failed")
+            raise RuntimeError("the pass is killed here")
         return real(rig.board, args)
 
     runner = rig.new()
-    runner.kanban = broken
-    with pytest.raises(HarnessError):
+    runner.kanban = dies_at_the_park
+    with pytest.raises(RuntimeError):
         runner.run_once()
-    assert "t_9" in rig.waits() and not rig.landed()  # recorded first
+    assert "t_9" in rig.waits() and not rig.landed()
     rig.board.card["status"] = "ready"  # the claim ran out
     rig.run()
     assert rig.board.card["status"] == "scheduled" and rig.claude.calls == 1
@@ -507,3 +524,99 @@ def test_state_md_names_the_wait_under_its_ticket(tmp_path):
     before = statefile.fingerprint(ctx, {})
     claude_wait.write({"t_9": wait | {"next_try": wait["next_try"] + 900}}, root)
     assert statefile.fingerprint(ctx, {}) != before  # a new "next try" rewrites the state
+
+
+# ---------- R2: a park or unpark the board refuses ----------
+
+
+@pytest.mark.parametrize("refused", [1, 2])
+def test_a_refused_park_is_tried_again_and_then_parks(world, refused):
+    rig = Rig(world, LIMIT)
+    rig.board.refuse["schedule"] = refused
+    assert rig.run() == "park failed t_9"  # the pass ends well, so the rest of it still runs
+    for _ in range(refused):
+        rig.clock.now += 60
+        assert rig.run() == "waiting for Claude (1)"
+    assert rig.board.card["status"] == "scheduled" and "park_failures" not in rig.waits()["t_9"]
+    assert "block" not in rig.board.verbs() and rig.claude.calls == 1 and not rig.landed()
+    assert len(rig.alerts) == 1 and reviewer.attempts(world[0]) == {}
+
+
+def test_a_park_refused_three_times_ends_as_the_old_transient_block(world):
+    rig = Rig(world, LIMIT)
+    rig.board.refuse["schedule"] = 99
+    for _ in range(5):
+        rig.run()
+        rig.clock.now += 60
+    blocks = [c for c in rig.board.calls if c[0] == "block"]
+    assert len(blocks) == 1 and blocks[0][2:4] == ["--kind", "transient"]
+    assert "could not park the card: " in blocks[0][4] and "five_hour" in blocks[0][4]
+    assert rig.board.verbs().count("schedule") == 3 and rig.waits() == {}
+    assert rig.board.card["status"] == "blocked" and not rig.landed()
+    assert rig.claude.calls == 1 and "complete" not in rig.board.verbs()
+
+
+def test_three_tries_even_when_the_wait_falls_due_between_them(world):
+    rig = Rig(world, ClaudeFault("claude -p failed"))
+    rig.board.refuse["schedule"] = 99
+    for _ in range(3):
+        rig.run()
+        rig.clock.now += 3600
+    assert rig.board.card["status"] == "blocked" and rig.claude.calls == 1 and not rig.landed()
+
+
+def test_a_park_that_took_but_reported_a_failure_counts_as_parked(world):
+    rig = Rig(world, LIMIT)
+    rig.board.deaf["schedule"] = 1
+    assert rig.run() == "waiting t_9"
+    assert rig.board.card["status"] == "scheduled" and "park_failures" not in rig.waits()["t_9"]
+
+
+def test_refusals_when_parking_a_readied_card_again_count_the_same_way(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.board.card["status"] = "ready"
+    rig.board.refuse["schedule"] = 99
+    for _ in range(5):
+        rig.clock.now += 60
+        rig.run()
+    assert rig.board.card["status"] == "blocked" and rig.board.verbs().count("block") == 1
+    assert rig.board.verbs().count("schedule") == 4  # the first park, then three refused
+    assert rig.claude.calls == 1 and not rig.landed()
+
+
+def test_if_the_board_refuses_the_block_too_the_pass_still_ends_and_says_it_once(world):
+    rig = Rig(world, LIMIT)
+    rig.board.refuse.update(schedule=99, block=3)
+    for _ in range(4):
+        rig.run()
+        rig.clock.now += 60
+    assert rig.board.card["status"] == "running" and not rig.landed()
+    assert sum("refuses both" in a for a in rig.alerts) == 1
+    for _ in range(3):
+        rig.run()
+    assert rig.board.card["status"] == "blocked" and rig.waits() == {} and rig.claude.calls == 1
+
+
+def test_a_refused_unpark_is_said_once_and_keeps_being_tried(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.board.refuse["unblock"] = 10
+    rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    for n in range(1, 11):
+        assert rig.run() == "waiting for Claude (1)", n
+        assert len(rig.alerts) == (1 if n < 3 else 2), n
+        rig.clock.now += 60
+    assert "refuses to unpark card t_9" in rig.alerts[1]
+    assert "the board refuses to unpark" in claude_wait.describe(rig.waits()["t_9"])
+    assert rig.events[-1] == rig.alerts[1] and "block" not in rig.board.verbs()
+    assert rig.claude.calls == 1 and not rig.landed()
+    assert rig.run() == "completed t_9" and rig.waits() == {}  # the board answers again
+
+
+def test_an_unpark_that_took_but_reported_a_failure_goes_straight_on(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.board.deaf["unblock"] = 1
+    rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    assert rig.run() == "completed t_9" and len(rig.alerts) == 1
