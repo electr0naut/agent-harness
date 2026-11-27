@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from pathlib import Path
 from . import (
     HarnessError,
     alert,
+    claude_wait,
     copies,
     decisions,
     fixloop,
@@ -613,8 +615,12 @@ class Runner:
         kit: Path = KIT,
         trusted_root: Path | None = None,
         code_root: Path | None = None,
+        send: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.time,
     ):
         self.trusted_root = trusted_root
+        self.send, self.clock = send, clock
+        self.events: list[str] = []  # D27: what STATE.md's "what changed" should say
         self.cfg, self.kanban, self.find, self.claude = cfg, kanban, find, claude
         self.base_cfg = cfg  # `cfg` becomes base plus the repo's overlay once a run is attached
         self.repo, self.default_repo, self.kit = repo, repo, kit
@@ -978,13 +984,89 @@ class Runner:
         (run_dir / "review.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
 
+    # --- D27: waiting for Claude ---
+
+    def _alert(self, text: str) -> None:
+        if self.send is None:
+            return
+        try:
+            self.send(alert.redact(text))
+        except (HarnessError, OSError, subprocess.SubprocessError) as exc:
+            print(f"could not send an alert: {exc}", file=sys.stderr)
+
+    def tend_waits(self) -> dict:
+        """Every pass: forget waits whose card moved on by other hands, unpark the ones that are
+        due, park again any that something readied early, and say once when a wait is long.
+        Returns the waits that are still not due."""
+        waits = claude_wait.read(self.trusted_root)
+        if not waits:
+            return {}
+        board = {
+            c.get("id"): c.get("status")
+            for c in json.loads(self.kanban(["list", "--assignee", "reviewer", "--json"]))
+        }
+        now, changed, blocked_until = self.clock(), False, {}
+        for cid, wait in list(waits.items()):
+            status = board.get(cid)
+            if status not in ("scheduled", "ready", "running"):
+                del waits[cid]  # archived, blocked or completed by someone else
+                changed = True
+                continue
+            if (
+                wait["kind"] == "limit"
+                and not wait["alerted_long"]
+                and now - wait["since"] > claude_wait.LONG_WAIT_S
+            ):
+                wait["alerted_long"] = changed = True
+                self._alert(
+                    f"{wait['key']}: the review has waited more than 6 hours for Claude's usage "
+                    f"limit (since {claude_wait.when(wait['since'])}); next try "
+                    f"{claude_wait.when(wait['next_try'])}"
+                )
+            if now < wait["next_try"]:
+                blocked_until[cid] = wait
+                if status == "ready":
+                    self.kanban(["schedule", cid, claude_wait.describe(wait)])
+            elif status == "scheduled":
+                self.kanban(["unblock", cid])
+        if changed:
+            claude_wait.write(waits, self.trusted_root)
+        return blocked_until
+
+    def _forget_wait(self, cid: str) -> None:
+        waits = claude_wait.read(self.trusted_root)
+        if waits.pop(cid, None) is not None:
+            claude_wait.write(waits, self.trusted_root)
+
+    def _park(self, cid: str, key: str, step: claude_wait.Step) -> str:
+        """Record the wait, take the card off the ready list without blocking it, and give it its
+        attempt back. Recorded first: if this pass dies in between, the claim runs out, the card is
+        ready again, and the next pass parks it."""
+        waits = claude_wait.read(self.trusted_root)
+        waits[cid] = step.wait
+        claude_wait.write(waits, self.trusted_root)
+        seen = attempts(self.kit)
+        seen.pop(cid, None)  # waiting is not a failed attempt
+        save_attempts(self.kit, seen)
+        said = f"{key}: the review is {claude_wait.describe(step.wait)}"
+        self.kanban(["schedule", cid, said])
+        if step.started:
+            self.events.append(said)
+            if step.wait["kind"] == "limit":
+                self._alert(said)
+        print(f"{said} ({step.wait['why']})")
+        return f"waiting {cid}"
+
     def run_once(self) -> str:
+        waiting = self.tend_waits()
         cards = json.loads(
             self.kanban(["list", "--assignee", "reviewer", "--status", "ready", "--json"])
         )
+        cards = [c for c in cards if c.get("id") not in waiting]
         card, key, bad = pick_card(self, cards, "reviewer runner")
         if card is None:
-            return "; ".join(bad) or "idle"
+            idle = f"waiting for Claude ({len(waiting)})" if waiting else "idle"
+            return "; ".join(bad) or idle
         cid = card["id"]
         seen = attempts(self.kit)
         if (
@@ -1020,13 +1102,32 @@ class Runner:
             report = self.review(key, self.kit / "work" / "runs" / key)
         except (RunFileError, specs.SpecInputError, copies.CopyError, fixloop.StillBroken) as exc:
             stop.set()
+            self._forget_wait(cid)
             self.kanban(["block", cid, "--kind", "needs_input", f"reviewer runner: {exc}"])
             return f"blocked {cid}"
+        except claude_wait.ClaudeLimit as exc:
+            stop.set()
+            old = claude_wait.read(self.trusted_root).get(cid)
+            return self._park(
+                cid, key,
+                claude_wait.after_limit(old, key, self.clock(), exc.resets_at, str(exc)),
+            )  # fmt: skip
+        except claude_wait.ClaudeFault as exc:
+            stop.set()
+            old = claude_wait.read(self.trusted_root).get(cid)
+            step = claude_wait.after_fault(old, key, self.clock(), str(exc))
+            if step is not None:
+                return self._park(cid, key, step)
+            self._forget_wait(cid)
+            self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
+            return f"failed {cid}"
         except (HarnessError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
             stop.set()
+            self._forget_wait(cid)
             self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
             return f"failed {cid}"
         stop.set()
+        self._forget_wait(cid)
         keep_record(self, key, "review", report)
         seen = attempts(self.kit)
         seen.pop(cid, None)  # a finished review is not a failed attempt
@@ -1120,7 +1221,8 @@ def make_claude(cfg: dict) -> Claude:
             "--max-budget-usd",
             str(budget or cl.get("max_usd_per_call", 0.75)),
             "--output-format",
-            "json",
+            "stream-json",  # D27: carries `rate_limit_event`, which plain json does not
+            "--verbose",  # the CLI requires it with stream-json
             "--json-schema",
             json.dumps(schema),
             "--no-session-persistence",
@@ -1136,25 +1238,25 @@ def make_claude(cfg: dict) -> Claude:
             ]
         else:
             argv += ["--tools", ""]
-        p = subprocess.run(
-            argv,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            check=False,
-            timeout=int(cl.get("timeout_s", 900)),
-        )
         try:
-            data = json.loads(p.stdout)
-        except ValueError as exc:
-            raise HarnessError(
-                f"claude -p returned no JSON (exit {p.returncode}): {p.stderr.strip()[-200:]}"
-            ) from exc
-        if data.get("is_error") or "structured_output" not in data:
-            raise HarnessError(
-                f"claude -p failed: subtype={data.get('subtype')} error={data.get('is_error')}"
+            p = subprocess.run(
+                argv,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                cwd=cwd,
+                check=False,
+                timeout=int(cl.get("timeout_s", 900)),
             )
+        except subprocess.TimeoutExpired as exc:
+            partial = exc.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", "replace")
+            data = claude_wait.interpret(None, partial, "")  # always raises: limit or fault
+        except OSError as exc:
+            raise claude_wait.ClaudeFault(f"claude -p could not be started: {exc}") from exc
+        else:
+            data = claude_wait.interpret(p.returncode, p.stdout, p.stderr)
         return data["structured_output"], float(data.get("total_cost_usd", 0.0))
 
     return call
@@ -1288,16 +1390,18 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
             failed = finish_tickets(ctx)
         from .gatekeeper import main_pass  # late import: gatekeeper builds on this module
 
-        out = main_pass(
-            Runner(
-                cfg,
-                hermes_kanban,
-                qwen_find,
-                make_claude(cfg),
-                Path(args.repo),
-                code_root=CODE_ROOT,
-            )
+        runner = Runner(
+            cfg,
+            hermes_kanban,
+            qwen_find,
+            make_claude(cfg),
+            Path(args.repo),
+            code_root=CODE_ROOT,
+            send=alert.configured_send(cfg),
         )
+        out = main_pass(runner)
+        if ctx is not None:
+            ctx.events += runner.events
     except (HarnessError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
         print(f"harness.reviewer error: {exc}", file=sys.stderr)
         if ctx is not None:

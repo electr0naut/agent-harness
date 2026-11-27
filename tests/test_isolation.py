@@ -8,6 +8,7 @@ from conftest import LIVE_KIT, MODULES, REAL_HOME, TOP, _functions
 
 from harness import (
     alert,
+    claude_wait,
     copies,
     decisions,
     fixloop,
@@ -47,6 +48,7 @@ PATHS = {
     "signing switch": lambda: signing.SETTING,
     "allowed signers": lambda: signing.SIGNERS,
     "jobs state": jobs.state_path,
+    "claude waits": claude_wait.path,
 }  # fmt: skip
 
 

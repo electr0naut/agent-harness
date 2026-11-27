@@ -1,0 +1,475 @@
+"""D27 part 1: a Claude usage limit makes the review wait and retry; other faults get one retry."""
+
+import json
+
+import pytest
+from test_reviewer import FINDING, FakeKanban, fake_claude, git, world  # noqa: F401
+
+from harness import HarnessError, claude_wait, pipeline, reviewer, statefile, trusted
+from harness.claude_wait import ClaudeFault, ClaudeLimit, interpret
+
+T0 = 1_000_000.0
+ALLOWED = {  # the shape of a real event of CLI 2.1.332 on a call that was allowed
+    "type": "rate_limit_event",
+    "rate_limit_info": {
+        "status": "allowed", "resetsAt": 1795808400, "rateLimitType": "five_hour",
+        "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled",
+    },
+}  # fmt: skip
+
+
+def rejected(resets=1795808400, kind="five_hour"):
+    info = {"status": "rejected", "rateLimitType": kind}
+    return {
+        "type": "rate_limit_event",
+        "rate_limit_info": info | ({"resetsAt": resets} if resets else {}),
+    }
+
+
+def stream(*events):
+    return "\n".join(json.dumps(e) for e in events)
+
+
+def failed(subtype="success", **more):
+    return {"type": "result", "subtype": subtype, "is_error": True} | more
+
+
+GOOD = {"type": "result", "subtype": "success", "is_error": False, "structured_output": {"a": 1}}
+
+
+# --- telling a limit from a fault ---
+
+
+def test_a_good_result_is_returned_also_when_overage_says_rejected():
+    assert interpret(0, stream({"type": "system"}, ALLOWED, GOOD), "")["structured_output"] == {
+        "a": 1
+    }
+
+
+def test_overage_rejected_on_an_allowed_window_is_not_a_limit():
+    with pytest.raises(ClaudeFault):
+        interpret(1, stream(ALLOWED, failed("error_during_execution")), "")
+
+
+def test_a_rejected_event_is_a_limit_and_carries_the_reset():
+    with pytest.raises(ClaudeLimit) as e:
+        interpret(1, stream(rejected(1795808400, "seven_day"), failed()), "")
+    assert e.value.resets_at == 1795808400 and "seven_day" in str(e.value)
+    with pytest.raises(ClaudeLimit) as e:
+        interpret(1, stream(rejected(None), failed()), "")
+    assert e.value.resets_at is None
+
+
+def test_a_rejected_event_that_the_call_survived_changes_nothing():
+    assert interpret(0, stream(rejected(), GOOD), "")["structured_output"] == {"a": 1}
+
+
+def test_a_429_on_the_result_is_a_limit():
+    with pytest.raises(ClaudeLimit):
+        interpret(1, stream(failed(api_error_status=429)), "")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "You've hit your session limit · resets 3:45pm",
+        "You’ve hit your weekly limit · resets Mon 12:00am",
+        "You've hit your Opus limit · resets 3:45pm",
+        "You've hit your Sonnet limit",
+        "You've hit your fast limit",
+        "You've hit your limit",
+        "You've hit your monthly spend limit · raise it in your settings",
+        "You've hit your individual spend limit · ask your admin",
+        "You've hit your individual usage limit",
+        "API Error: Request rejected (429) · this may be a temporary capacity issue.",
+        "API Error: Server is temporarily limiting requests (not your usage limit)",
+    ],
+)
+def test_each_documented_text_is_a_limit_in_a_failed_result_or_on_stderr(text):
+    for out, err in (
+        (stream(failed(result=text)), ""),
+        (stream(failed("error_during_execution", errors=[text])), ""),
+        ("", text),
+        ("", "some warning\n" + text),
+    ):
+        with pytest.raises(ClaudeLimit) as e:
+            interpret(1, out, err)
+        assert e.value.resets_at is None  # a time in a text names no zone: not read
+
+
+@pytest.mark.parametrize(
+    ("out", "err"),
+    [
+        (stream(failed(result='The diff says "You\'ve hit your session limit" in a string')), ""),
+        (
+            stream(
+                failed(api_error_status=529, result="API Error: Repeated 529 Overloaded errors.")
+            ),
+            "",
+        ),
+        (stream(failed(result="Not logged in")), ""),
+        (stream(failed("error_during_execution", errors=["boom"])), ""),
+        ("", "segmentation fault"),
+        ("", ""),
+        # the model's own words on a result that is not an error are never searched
+        (
+            stream(
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "result": "You've hit your session limit",
+                }
+            ),
+            "",
+        ),  # fmt: skip
+    ],
+)
+def test_anything_else_is_a_fault(out, err):
+    with pytest.raises(ClaudeFault):
+        interpret(1, out, err)
+
+
+@pytest.mark.parametrize("subtype", claude_wait.OUR_OWN_CAPS)
+def test_a_stop_at_our_own_cap_is_never_a_limit(subtype):
+    out = stream(
+        rejected(), failed(subtype, errors=["You've hit your limit"], api_error_status=429)
+    )
+    with pytest.raises(ClaudeFault):
+        interpret(1, out, "")
+
+
+def test_a_timeout_is_a_limit_only_if_a_rejection_had_been_seen():
+    with pytest.raises(ClaudeFault, match="timed out"):
+        interpret(None, stream(ALLOWED), "")
+    with pytest.raises(ClaudeLimit):
+        interpret(None, stream(rejected()) + "\n{half a li", "")
+
+
+# --- the real call, against a stand-in program ---
+
+
+def stand_in(tmp_path, stdout="", stderr="", code=0, sleep=0):
+    (tmp_path / "out").write_text(stdout)
+    (tmp_path / "err").write_text(stderr)
+    prog = tmp_path / "claude"
+    prog.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$@" > {tmp_path}/argv\ncat {tmp_path}/out\n'
+        f"cat {tmp_path}/err >&2\nsleep {sleep}\nexit {code}\n"
+    )
+    prog.chmod(0o755)
+    return reviewer.make_claude({"claude": {"bin": str(prog), "timeout_s": 2}})
+
+
+def test_the_call_asks_for_stream_json_and_reads_it(tmp_path):
+    call = stand_in(tmp_path, stream(ALLOWED, GOOD | {"total_cost_usd": 0.25}))
+    assert call("p", {}, None, None) == ({"a": 1}, 0.25)
+    argv = (tmp_path / "argv").read_text()
+    assert "--output-format\nstream-json\n--verbose\n" in argv
+
+
+@pytest.mark.parametrize(
+    ("kw", "kind"),
+    [
+        ({"stdout": stream(rejected(), failed()), "code": 1}, ClaudeLimit),
+        ({"stderr": "You've hit your session limit · resets 3pm", "code": 1}, ClaudeLimit),
+        ({"stderr": "boom", "code": 1}, ClaudeFault),
+        ({"stdout": stream(ALLOWED), "sleep": 6}, ClaudeFault),
+    ],
+)
+def test_the_call_raises_the_right_kind(tmp_path, kw, kind):
+    with pytest.raises(kind):
+        stand_in(tmp_path, **kw)("p", {}, None, None)
+
+
+def test_a_missing_program_is_a_fault(tmp_path):
+    with pytest.raises(ClaudeFault, match="could not be started"):
+        reviewer.make_claude({"claude": {"bin": str(tmp_path / "none")}})("p", {}, None, None)
+
+
+# --- when to try again ---
+
+
+def test_the_next_try_is_never_before_a_named_reset():
+    s = claude_wait.after_limit(None, "K-1", T0, T0 + 7000, "w")
+    assert s.started and s.wait["next_try"] == T0 + 7000 + claude_wait.RESET_MARGIN_S
+
+
+def test_without_a_reset_the_gap_grows_from_15_minutes_to_an_hour():
+    wait, now, gaps = None, T0, []
+    for _ in range(6):
+        wait = claude_wait.after_limit(wait, "K-1", now, None, "w").wait
+        gaps.append((wait["next_try"] - now) / 60)
+        now = wait["next_try"]
+    assert gaps == [15, 30, 60, 60, 60, 60] and wait["since"] == T0 and wait["tries"] == 6
+
+
+@pytest.mark.parametrize("reset", [T0 - 1, T0, T0 + 9 * 24 * 3600])
+def test_a_reset_that_cannot_be_right_is_not_believed(reset):
+    wait = claude_wait.after_limit(None, "K-1", T0, reset, "w").wait
+    assert wait["next_try"] == T0 + 900 and not wait["named_reset"]
+
+
+# --- the review runner ---
+
+
+class Board(FakeKanban):
+    """One reviewer card with a real status, and the rules of `schedule` and `unblock`."""
+
+    def __init__(self):
+        super().__init__([])
+        self.card = {"id": "t_9", "title": "PRC-1 · reviewer", "status": "ready"}
+
+    def __call__(self, args):
+        self.calls.append(args)
+        verb = args[0]
+        if verb == "list":
+            wanted = args[args.index("--status") + 1] if "--status" in args else None
+            return json.dumps([self.card] if wanted in (None, self.card["status"]) else [])
+        change = {"claim": "running", "schedule": "scheduled", "unblock": "ready",
+                  "block": "blocked", "complete": "done"}.get(verb)  # fmt: skip
+        if change:
+            self.card["status"] = change
+        return ""
+
+    def verbs(self):
+        return [c[0] for c in self.calls if c[0] not in ("list", "heartbeat")]
+
+
+class Clock:
+    now = T0
+
+    def __call__(self):
+        return self.now
+
+
+class Script:
+    """A claude whose calls fail as listed, in order, and succeed after that."""
+
+    def __init__(self, *failures):
+        self.failures, self.calls = list(failures), 0
+
+    def __call__(self, prompt, schema, cwd, tools, budget=None):
+        self.calls += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return fake_claude(verdict="refuted")(prompt, schema, cwd, tools)
+
+
+class Rig:
+    def __init__(self, world, *failures):  # noqa: F811
+        kit, repo, run, cfg = world
+        self.world, self.board, self.clock, self.claude = world, Board(), Clock(), Script(*failures)
+        self.alerts = []
+        self.root = kit.parent / "trusted"
+        find = lambda prompt: json.dumps({"findings": [FINDING]})  # noqa: E731
+        self.new = lambda: reviewer.Runner(
+            cfg, self.board, find, self.claude, repo, kit, self.root,
+            send=self.alerts.append, clock=self.clock,
+        )  # fmt: skip
+        self.events = []
+        self.main = git(trusted.trusted_repo(repo, self.root), "rev-parse", "main")
+
+    def run(self):
+        r = self.new()  # a new runner each pass, as the timer makes them
+        out = r.run_once()
+        self.events += r.events
+        return out
+
+    def landed(self):
+        repo = self.world[1]
+        return git(trusted.trusted_repo(repo, self.root), "rev-parse", "main") != self.main
+
+    def waits(self):
+        return claude_wait.read(self.root)
+
+
+LIMIT = ClaudeLimit("usage limit (five_hour)", T0 + 5000)
+
+
+def test_a_limit_parks_the_card_without_blocking_it_or_counting_an_attempt(world):
+    rig = Rig(world, LIMIT)
+    assert rig.run() == "waiting t_9"
+    assert rig.board.card["status"] == "scheduled" and "block" not in rig.board.verbs()
+    assert reviewer.attempts(world[0]) == {}
+    wait = rig.waits()["t_9"]
+    assert (wait["kind"], wait["since"], wait["next_try"]) == ("limit", T0, T0 + 5060)
+    assert len(rig.alerts) == 1 and "waiting for Claude's usage limit since" in rig.alerts[0]
+    assert rig.events == [rig.alerts[0]] and not rig.landed()
+
+
+def test_a_waiting_card_is_not_tried_early_and_never_lands(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    for later in (60, 4000, 5059):
+        rig.clock.now = T0 + later
+        assert rig.run() == "waiting for Claude (1)" or rig.run() == "idle"
+    assert rig.claude.calls == 1 and not rig.landed()
+    assert "complete" not in rig.board.verbs() and rig.board.verbs().count("unblock") == 0
+    assert len(rig.alerts) == 1  # not one per pass
+
+
+def test_a_card_readied_early_is_parked_again_and_not_reviewed(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.board.card["status"] = "ready"  # something unparked it
+    rig.clock.now = T0 + 100
+    rig.run()
+    assert rig.board.card["status"] == "scheduled" and rig.claude.calls == 1
+
+
+def test_a_limit_that_clears_on_the_second_try_lands_once_reviewed(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.clock.now = T0 + 5061
+    assert rig.run() == "completed t_9"
+    assert rig.landed() and rig.waits() == {} and rig.board.card["status"] == "done"
+    verbs = rig.board.verbs()
+    assert verbs.index("unblock") < len(verbs) - 1 and verbs[-1] == "complete"
+
+
+def test_limits_without_a_reset_keep_waiting_for_as_long_as_it_takes(world):
+    none = [ClaudeLimit("the API answered 429") for _ in range(9)]
+    rig = Rig(world, *none)
+    for n in range(9):
+        assert rig.run() == "waiting t_9", n
+        rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    assert rig.waits()["t_9"]["since"] == T0 and "block" not in rig.board.verbs()
+    assert rig.run() == "completed t_9"
+
+
+def test_a_wait_over_six_hours_alerts_once_more_and_only_once(world):
+    rig = Rig(world, ClaudeLimit("usage limit", T0 + 30 * 3600))
+    rig.run()
+    for hours in (1, 5.9):
+        rig.clock.now = T0 + hours * 3600
+        rig.run()
+    assert len(rig.alerts) == 1
+    for hours in (6.1, 7, 20):
+        rig.clock.now = T0 + hours * 3600
+        rig.run()
+    assert len(rig.alerts) == 2 and "more than 6 hours" in rig.alerts[1]
+    assert not rig.landed()
+
+
+def test_a_fault_gets_one_retry_after_five_minutes_and_then_blocks(world):
+    rig = Rig(world, ClaudeFault("claude -p failed: x"), ClaudeFault("claude -p failed: again"))
+    assert rig.run() == "waiting t_9"
+    assert rig.waits()["t_9"]["next_try"] == T0 + 300 and rig.alerts == []
+    assert "retrying once after a Claude fault" in rig.events[0]
+    rig.clock.now = T0 + 299
+    rig.run()
+    assert rig.claude.calls == 1
+    rig.clock.now = T0 + 301
+    assert rig.run() == "failed t_9"
+    blocked = [c for c in rig.board.calls if c[0] == "block"][-1]
+    assert blocked[2:4] == ["--kind", "transient"] and "again" in blocked[-1]
+    assert rig.waits() == {} and not rig.landed()
+
+
+def test_a_fault_that_clears_on_the_retry_goes_through(world):
+    rig = Rig(world, ClaudeFault("x"))
+    rig.run()
+    rig.clock.now = T0 + 301
+    assert rig.run() == "completed t_9" and rig.landed()
+
+
+def test_a_limit_between_two_faults_does_not_give_a_second_retry(world):
+    rig = Rig(world, ClaudeFault("a"), ClaudeLimit("429"), ClaudeFault("b"))
+    rig.run()
+    rig.clock.now = T0 + 301
+    assert rig.run() == "waiting t_9" and rig.waits()["t_9"]["kind"] == "limit"
+    rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    assert rig.run() == "failed t_9"
+
+
+def test_an_error_that_is_not_claudes_blocks_at_once_as_before(world):
+    rig = Rig(world, HarnessError("something else"))
+    assert rig.run() == "failed t_9" and rig.waits() == {}
+
+
+@pytest.mark.parametrize("status", ["blocked", "done", "archived"])
+def test_a_wait_is_forgotten_when_someone_else_moves_the_card(world, status):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    rig.board.card["status"] = status
+    rig.run()
+    assert rig.waits() == {} and not rig.landed()
+
+
+def test_if_the_card_cannot_be_parked_the_pass_fails_and_nothing_lands(world):
+    rig = Rig(world, LIMIT)
+    real = rig.board.__class__.__call__
+
+    def broken(args):
+        if args[0] == "schedule":
+            raise HarnessError("kanban schedule failed")
+        return real(rig.board, args)
+
+    runner = rig.new()
+    runner.kanban = broken
+    with pytest.raises(HarnessError):
+        runner.run_once()
+    assert "t_9" in rig.waits() and not rig.landed()  # recorded first
+    rig.board.card["status"] = "ready"  # the claim ran out
+    rig.run()
+    assert rig.board.card["status"] == "scheduled" and rig.claude.calls == 1
+
+
+def test_a_corrupt_waits_file_reviews_nothing(world):
+    rig = Rig(world)
+    claude_wait.path(rig.root).parent.mkdir(parents=True, exist_ok=True)
+    claude_wait.path(rig.root).write_text("[not json")
+    with pytest.raises(HarnessError, match="corrupt"):
+        rig.run()
+    assert rig.claude.calls == 0 and not rig.landed()
+
+
+def test_the_waits_are_kept_outside_the_work_folder(world):
+    rig = Rig(world, LIMIT)
+    rig.run()
+    assert claude_wait.path(rig.root).parent == rig.root.parent
+    assert not list((world[0] / "work").rglob("claude-waits.json"))
+
+
+# --- STATE.md ---
+
+
+def test_state_md_names_the_wait_under_its_ticket(tmp_path):
+    root = tmp_path / "state" / "trusted"
+    wait = claude_wait.after_limit(None, "K-1", T0, T0 + 5000, "w").wait
+    claude_wait.write({"t_9": wait}, root)
+    text = statefile.markdown(
+        {
+            "kit": "k",
+            "blocks": [],
+            "holds": [],
+            "last_hidden_suite": None,
+            "profiles": {},
+            "instructions_without_report": [],
+            "tickets": [
+                {
+                    "key": "K-1",
+                    "repo": "r",
+                    "finished": False,
+                    "cards": {},
+                    "claude_wait": claude_wait.describe(wait),
+                }
+            ],
+        },  # fmt: skip
+        [],
+        "now",
+    )
+    line = next(x for x in text.splitlines() if "usage limit" in x)
+    assert "waiting for Claude's usage limit since " in line and ", next try " in line
+    assert text.index("**K-1**") < text.index(line)
+
+    class Ctx:
+        pass
+
+    ctx = Ctx()
+    ctx.root = root
+    pipeline.write_registry([], root)
+    before = statefile.fingerprint(ctx, {})
+    claude_wait.write({"t_9": wait | {"next_try": wait["next_try"] + 900}}, root)
+    assert statefile.fingerprint(ctx, {}) != before  # a new "next try" rewrites the state

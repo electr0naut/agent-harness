@@ -16,7 +16,17 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from . import HarnessError, acceptance, decisions, hostkit, pipeline, publish, records, trusted
+from . import (
+    HarnessError,
+    acceptance,
+    claude_wait,
+    decisions,
+    hostkit,
+    pipeline,
+    publish,
+    records,
+    trusted,
+)
 from .gates import GIT_SAFE
 
 REPORT_AS = re.compile(r"Report (?:as|in) `([\w.-]+\.md)`")
@@ -100,7 +110,11 @@ def fingerprint(ctx: pipeline.Context, cards: dict) -> str:
         for c in cards.values()
         if c.get("title", "").split(" ")[0] in keys or _is_hold(c)
     )
-    return json.dumps([hostkit.reviewed_sha(), mine, live], sort_keys=True)
+    waits = sorted(
+        (w["key"], w["kind"], w["since"], w["next_try"])
+        for w in claude_wait.read(ctx.root).values()
+    )
+    return json.dumps([hostkit.reviewed_sha(), mine, live, waits], sort_keys=True)
 
 
 def _is_hold(card: dict) -> bool:
@@ -135,6 +149,9 @@ def build(ctx: pipeline.Context, cards: dict, profiles: dict, instructions) -> d
         tickets.append(
             {"key": e["key"], "repo": e["repo"], "finished": bool(e["finished"]), "cards": stage}
         )
+        waiting = [w for w in claude_wait.read(ctx.root).values() if w["key"] == e["key"]]
+        if waiting and not e["finished"]:
+            tickets[-1]["claude_wait"] = claude_wait.describe(waiting[0])
         failed = mutation_error(e, ctx.root)
         if failed:
             tickets[-1]["mutation_error"] = failed
@@ -189,6 +206,8 @@ def markdown(state: dict, events: list[str], now: str) -> str:
     for t in state["tickets"]:
         cards = ", ".join(f"{k.split('· ', 1)[-1]}: {v}" for k, v in sorted(t["cards"].items()))
         out.append(f"- **{t['key']}** ({'finished' if t['finished'] else 'open'}): {cards}")
+        if t.get("claude_wait"):
+            out.append(f"  - **{t['claude_wait']}**")
         if t.get("mutation_error"):
             text = t["mutation_error"].replace("`", "'")
             out.append(f"  - **mutation run errored** (report-only, no result): {text}")
