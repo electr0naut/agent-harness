@@ -183,4 +183,9 @@ def test_the_reviewed_table_matches_the_order():
     assert cfg["expected_hidden"] == {REPO: {
         "FXL-14": ["acc-presentation.test.js"], "FXL-15": ["acc-order-story.test.js"],
         "FXL-16": ["acc-trades.test.js"], "FXL-17": [MINE],
+        "FXL-19": [
+            "acc-limits.test.js", "acc-analyse.test.js",
+            "acc-presentation.test.js", "acc-performance.test.js",
+        ],
+        "FXL-20": ["acc-paging.test.js"], "FXL-21": ["acc-pager.test.js"],
     }}  # fmt: skip
