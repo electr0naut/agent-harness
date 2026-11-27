@@ -778,7 +778,12 @@ def test_a_runner_pass_finishes_and_reports_even_when_gate_work_fails(
     monkeypatch.setattr(reviewer, "KIT", tmp_path)
     (tmp_path / "work").mkdir()
     monkeypatch.setattr(reviewer.queue, "relink_bounced", lambda k: [])
-    monkeypatch.setattr(reviewer, "apply_decisions", lambda c: ["rejected D-1: no"])
+
+    def decide(c):
+        seen.append("decisions")
+        return ["rejected D-1: no"]
+
+    monkeypatch.setattr(reviewer, "apply_decisions", decide)
     monkeypatch.setattr(reviewer.pipeline, "finish_pass", lambda ctx: seen.append("finish"))
     monkeypatch.setattr(
         reviewer, "report_pass", lambda ctx: seen.append(("report", list(ctx.events)))
@@ -794,6 +799,42 @@ def test_a_runner_pass_finishes_and_reports_even_when_gate_work_fails(
     monkeypatch.setattr(gatekeeper, "main_pass", gate_work)
     code, why = reviewer._pass(["--config", str(cfg)])
     if broken:
-        assert code == 2 and seen == ["finish", "gate", ("report", [])]
+        assert code == 2 and seen == ["decisions", "finish", "gate", ("report", [])]
     else:
-        assert code == 0 and seen == ["finish", "gate", "finish", ("report", [])]
+        # D19-code-review: decisions come before any acceptance run of the pass
+        assert code == 0 and seen == ["decisions", "finish", "gate", "finish", ("report", [])]
+
+
+def test_a_refresh_and_a_retire_pushed_together_land_before_the_pass_runs_anything(w, tmp_path):
+    """Both are applied by one `run_pass`, so no acceptance run can fall between them."""
+    from test_d15 import World
+    from test_d19 import CFG as COPY_CFG
+    from test_d19 import ONE, content
+
+    d = World(tmp_path / "review")
+    for name, text in content().items():
+        path = d.origin / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    git(d.origin, "add", "-A")
+    git(d.origin, "commit", "-qm", "content")
+    commit = git(d.origin, "rev-parse", "HEAD")
+    history = copies.home(d.root) / "acceptance-history/fix-lens.json"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(json.dumps({"passed": [ONE], "runs": []}))
+    d.write("D-20261127-1.json", {
+        "id": "D-20261127-1", "action": "refresh_copies", "key": "FXL-9", "reason": "r",
+        "commit": commit,
+    })  # fmt: skip
+    d.write("D-20261127-2.json", {
+        "id": "D-20261127-2", "action": "retire_hidden", "key": "FXL-9", "reason": "r",
+        "tests": [ONE],
+    })  # fmt: skip
+    applier = decisions.Applier(
+        d.board, d.tmp / "kit", d.s, d.cleared.append, root=d.root, cfg=COPY_CFG,
+        reading_writer=lambda p, b: None,
+    )  # fmt: skip
+    done = decisions.run_pass(applier, d.posted.append, d.logged.append)
+    assert [x.split()[0] for _, x in done] == ["applied", "applied"]
+    assert copies.read_state(d.root)["fix-lens"]["commit"] == commit
+    assert json.loads(history.read_text())["passed"] == []
