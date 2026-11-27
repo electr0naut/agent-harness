@@ -11,15 +11,19 @@ The gate field never changes `passed`: it is report-only until the reviewer deci
 
 from __future__ import annotations
 
+import argparse
 import ast
+import contextlib
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+import tomllib
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from . import HarnessError
@@ -238,6 +242,43 @@ def norm_test(name: str) -> str:
     return " ".join(name.replace(" > ", " ").split())
 
 
+def source_text_tests(cfg: dict, wt: Path, test_globs: list[str], is_test) -> list[str]:
+    """`[mutation] source_text_tests` (D22): tests that judge the *text* of the source files.
+
+    Stryker rewrites the files it mutates (its helper even contains `new Function`), so such a test
+    reads the rewritten text, fails the unmutated run, and no mutation result is written. The list
+    is in the reviewed config; every entry must name an existing test file, or the run is an error:
+    a stale entry must not silently stop meaning anything.
+    """
+    value = cfg.get("mutation", {}).get("source_text_tests", [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise HarnessError("[mutation] source_text_tests must be a list of paths")
+    for v in value:
+        if any(c in v for c in "*?[]") or v.startswith("/") or ".." in v.split("/"):
+            raise HarnessError(f"[mutation] source_text_tests takes exact paths, no globs: {v!r}")
+        path = wt / v
+        if path.is_symlink() or not path.is_file() or not is_test(v, test_globs):
+            raise HarnessError(f"[mutation] source_text_tests names no existing test file: {v!r}")
+    return sorted(set(value))
+
+
+@contextlib.contextmanager
+def set_aside(wt: Path, names: list[str]) -> Iterator[None]:
+    """Take `names` out of the throwaway worktree for the engine's run, and put them back. The
+    gates have already run them on the real code (this is the last step that uses the tree)."""
+    with tempfile.TemporaryDirectory(prefix="harness-aside-") as hold:
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for i, name in enumerate(names):
+                kept = Path(hold) / str(i)
+                shutil.move(wt / name, kept)
+                moved.append((kept, wt / name))
+            yield
+        finally:
+            for kept, original in moved:
+                shutil.move(kept, original)
+
+
 def run_stryker(
     cfg: dict,
     wt: Path,
@@ -253,6 +294,7 @@ def run_stryker(
     if not cmd:
         raise HarnessError("mutation.js_cmd is not set")
     cap = int(m.get("time_cap_s", 300))
+    aside = source_text_tests(cfg, wt, test_globs, is_test)  # checked even if nothing is mutated
     data = set(cfg.get("review", {}).get("data_modules", []))  # D19: no logic in them to mutate
     src = {
         p: ls
@@ -281,16 +323,18 @@ def run_stryker(
         )  # fmt: skip
     )
     started = time.monotonic()
-    code, out = run(f"{cmd} run", wt, cap)
+    with set_aside(wt, aside):
+        code, out = run(f"{cmd} run", wt, cap)
     incomplete = code == 124
+    left_out = {"source_text_tests_left_out": aside} if aside else {}
     try:
         data = json.loads((wt / report).read_text())
     except (OSError, ValueError):
         if incomplete:
             return {"ran": True, "engine": "stryker", "incomplete": True, "blocking": False,
-                    OUTPUT: out,
+                    OUTPUT: out, **left_out,
                     "error": f"stryker hit the {cap}s cap before it wrote a report"}  # fmt: skip
-        return {"ran": True, OUTPUT: out,
+        return {"ran": True, OUTPUT: out, **left_out,
                 "error": f"stryker wrote no report (exit {code}): {out[-300:]}"}  # fmt: skip
     by_ac = ac_for_tests(implement)
     ac_of: dict[tuple[str, str], list[str]] = {}
@@ -345,6 +389,7 @@ def run_stryker(
     )
     return {
         OUTPUT: out,
+        **left_out,
         "ran": True, "engine": "stryker", "incomplete": incomplete, "warning": warning,
         "seconds": round(time.monotonic() - started, 1), **counts, "survivors": survivors,
         "survivors_by_ac": {a: v for a, v in per_ac.items() if v},
@@ -373,3 +418,30 @@ def gate_field(
         return engine(cfg, wt, changed, implement, run, test_globs, is_test)
     except (HarnessError, OSError, ValueError) as exc:
         return {"ran": False, "error": str(exc)[:300], "blocking": False}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The container half of `tools/rerun_mutation.py`: the gate's mutation step, alone, on a
+    prepared throwaway tree, with the gate's config. Writes `result.json` and the output."""
+    from . import repos
+    from .gates import is_test_file
+
+    ap = argparse.ArgumentParser(prog="harness.mutation")
+    for name in ("--config", "--overlay", "--worktree", "--changed", "--implement", "--out"):
+        ap.add_argument(name, required=True)
+    args = ap.parse_args(argv)
+    cfg = repos.merge(
+        tomllib.loads(Path(args.config).read_text()), repos.load_overlay(Path(args.overlay))
+    )
+    changed = {k: set(v) for k, v in json.loads(Path(args.changed).read_text()).items()}
+    implement = json.loads(Path(args.implement).read_text())
+    globs = cfg.get("commands", {}).get("test_globs", ["tests/*"])
+    out = Path(args.out)
+    field = gate_field(cfg, Path(args.worktree), changed, implement, globs, is_test_file)
+    keep_output(field, out)
+    (out / "result.json").write_text(json.dumps(field, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

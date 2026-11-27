@@ -108,6 +108,20 @@ def _is_hold(card: dict) -> bool:
     return title.startswith(("hold before ", "HOLD:")) and card.get("status") != "done"
 
 
+def mutation_error(entry: dict, root: Path | None = None) -> str | None:
+    """D22: the error of this ticket's latest mutation run (the gate's, or a later rerun), from the
+    host's own records. None when the latest run had no error."""
+    runs = [
+        (r["at"], r["data"].get("mutation") or {})
+        for kind in ("gates", "mutation-rerun")
+        for r in records.load(entry["key"], kind, entry["loaded_at"], root)
+    ]
+    if not runs:
+        return None
+    error = max(runs, key=lambda x: x[0])[1].get("error")
+    return " ".join(str(error).split())[:200] if error else None
+
+
 def build(ctx: pipeline.Context, cards: dict, profiles: dict, instructions) -> dict:
     tickets, blocks, holds, last = [], [], [], None
     for e in pipeline.read_registry(ctx.root):
@@ -121,6 +135,9 @@ def build(ctx: pipeline.Context, cards: dict, profiles: dict, instructions) -> d
         tickets.append(
             {"key": e["key"], "repo": e["repo"], "finished": bool(e["finished"]), "cards": stage}
         )
+        failed = mutation_error(e, ctx.root)
+        if failed:
+            tickets[-1]["mutation_error"] = failed
         for c in cards.values():
             if c.get("title", "").startswith(f"{e['key']} · ") and c["status"] == "blocked":
                 shown = json.loads(ctx.kanban(["show", c["id"], "--json"]))
@@ -171,6 +188,9 @@ def markdown(state: dict, events: list[str], now: str) -> str:
     for t in state["tickets"]:
         cards = ", ".join(f"{k.split('· ', 1)[-1]}: {v}" for k, v in sorted(t["cards"].items()))
         out.append(f"- **{t['key']}** ({'finished' if t['finished'] else 'open'}): {cards}")
+        if t.get("mutation_error"):
+            text = t["mutation_error"].replace("`", "'")
+            out.append(f"  - **mutation run errored** (report-only, no result): {text}")
     out += ["" if state["tickets"] else "- none loaded", "## Blocks"]
     out += [
         f"- {b['card']} (`{b['id']}`), head `{b['head']}`: {' '.join(b['reason'].split())}"

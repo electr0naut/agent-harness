@@ -17,7 +17,7 @@ MODULES = sorted(p.stem for p in (TOP / "src" / "harness").glob("*.py") if p.ste
 # How a fresh process reaches each tool without doing anything:
 HELP = (  # `--help` exits before any work
     "approve_test_edit", "deploy", "deploy_host_kit", "load_tickets", "migrate_fix_ledger",
-    "reset_attempt", "review_variant",
+    "reset_attempt", "rerun_mutation", "review_variant",
 )  # fmt: skip
 USAGE = ("record_tickets",)  # no `--help`: with no arguments it prints its usage and stops
 # no `--help` and no dry run, and some would act if run: the file is executed up to its
