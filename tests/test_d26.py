@@ -739,6 +739,8 @@ def test_the_unit_gives_a_job_nothing_to_write_that_a_later_job_would_run():
         "/var/lib/harness-jobs/outbox",
     ]  # fmt: skip
     assert unit_lines("PrivateIPC") == ["yes"] and "/dev/shm" in unit_lines("TemporaryFileSystem")
+    # ProtectSystem=strict leaves /home writable: without this line the job can write its home
+    assert unit_lines("ProtectHome") == ["read-only"] and unit_lines("ProtectSystem") == ["strict"]
 
 
 @needs_ssh

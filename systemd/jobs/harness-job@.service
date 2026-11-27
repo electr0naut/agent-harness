@@ -28,8 +28,11 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 # **not the home:** what a job leaves there (git, ssh, shell or CLI files) would act on the next
-# one. SSH still reads ~/.ssh, which no job can write. /dev is outside ProtectSystem, so shared
-# memory and IPC are made private too.
+# one. ProtectSystem=strict does **not** cover it: /home, /root and /run/user are ProtectHome's
+# (on systemd 255 strict alone left /home writable). ProtectHome=read-only makes them read-only,
+# and ReadWritePaths opens only the job folders again. SSH still reads ~/.ssh, which no job can
+# write. /dev is outside both, so shared memory and IPC are made private too.
+ProtectHome=read-only
 PrivateIPC=yes
 TemporaryFileSystem=/dev/shm
 ReadWritePaths=/home/harness-job/jobs /var/lib/harness-jobs/proof/requests /var/lib/harness-jobs/outbox
