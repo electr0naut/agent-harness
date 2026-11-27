@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -193,6 +195,31 @@ def run_python(
     }  # fmt: skip
 
 
+# The engine's whole output travels under this key until `keep_output` moves it to a file.
+OUTPUT = "_output"
+MAX_OUTPUT_BYTES = 5_000_000
+LOG_NAME = "mutation-output.log"
+
+
+def keep_output(field: dict, folder: Path | None) -> dict:
+    """Write the engine's whole output into the run folder and name the file in the field. The run
+    folder is worker-writable: the file is replaced, so a planted link is not written through."""
+    out = field.pop(OUTPUT, None)
+    if out is None or folder is None:
+        return field
+    try:
+        data = out.encode("utf-8", "replace")[-MAX_OUTPUT_BYTES:]
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".mutation-")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, folder / LOG_NAME)
+        field["log"] = LOG_NAME
+    except OSError as exc:  # report-only, like the rest of this field
+        field["log_error"] = str(exc)[:200]
+    return field
+
+
 JS_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
 
 
@@ -226,10 +253,11 @@ def run_stryker(
     if not cmd:
         raise HarnessError("mutation.js_cmd is not set")
     cap = int(m.get("time_cap_s", 300))
+    data = set(cfg.get("review", {}).get("data_modules", []))  # D19: no logic in them to mutate
     src = {
         p: ls
         for p, ls in changed.items()
-        if p.endswith(JS_SUFFIXES) and ls and not is_test(p, test_globs)
+        if p.endswith(JS_SUFFIXES) and ls and p not in data and not is_test(p, test_globs)
     }
     if not src:
         return {"ran": False, "skipped": "no changed source lines to mutate"}
@@ -245,7 +273,9 @@ def run_stryker(
                 "coverageAnalysis": "perTest",
                 "timeoutMS": int(m.get("mutant_timeout_ms", 20000)),
                 "concurrency": 2,
-                "disableTypeChecks": True,
+                # must stay off: when on, Stryker adds `// @ts-nocheck` to every copied JS file,
+                # so a test that compares committed bytes fails the unmutated run (FXL-8)
+                "disableTypeChecks": False,
                 "ignoreStatic": True,
             }
         )  # fmt: skip
@@ -258,8 +288,10 @@ def run_stryker(
     except (OSError, ValueError):
         if incomplete:
             return {"ran": True, "engine": "stryker", "incomplete": True, "blocking": False,
+                    OUTPUT: out,
                     "error": f"stryker hit the {cap}s cap before it wrote a report"}  # fmt: skip
-        return {"ran": True, "error": f"stryker wrote no report (exit {code}): {out[-300:]}"}
+        return {"ran": True, OUTPUT: out,
+                "error": f"stryker wrote no report (exit {code}): {out[-300:]}"}  # fmt: skip
     by_ac = ac_for_tests(implement)
     ac_of: dict[tuple[str, str], list[str]] = {}
     for ac, ids in by_ac.items():
@@ -312,6 +344,7 @@ def run_stryker(
         else None
     )
     return {
+        OUTPUT: out,
         "ran": True, "engine": "stryker", "incomplete": incomplete, "warning": warning,
         "seconds": round(time.monotonic() - started, 1), **counts, "survivors": survivors,
         "survivors_by_ac": {a: v for a, v in per_ac.items() if v},

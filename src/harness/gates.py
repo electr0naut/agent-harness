@@ -399,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     except (HarnessError, OSError, KeyError, ValueError) as exc:
         print(f"harness.gates error: {exc}", file=sys.stderr)
         return 2
+    mutation.keep_output(report["mutation"], Path(args.report).parent if args.report else None)
     text = json.dumps(report, indent=2)
     if args.report:
         Path(args.report).write_text(text + "\n")

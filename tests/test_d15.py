@@ -135,7 +135,7 @@ def test_hold_then_release_each_once(w):
         ({"action": "unblock_once", "card": "t_aaaa1111", "reason": ""}, "missing field(s)"),
         ({"action": "approve_test_edit", "head": HEAD}, "missing field(s): files"),
         ({"action": "approve_test_edit", "head": "7f4", "files": ["a"]}, "40-character"),
-        ({"action": "approve_test_edit", "head": HEAD, "files": "a"}, "list of paths"),
+        ({"action": "approve_test_edit", "head": HEAD, "files": "a"}, "list of strings"),
         ({"action": "reset_attempt", "head": HEAD}, "unexpected field(s)"),
         ({"action": "unblock_once", "card": "--all"}, "not a card id"),
         ({"action": "reset_attempt", "key": "fxl-1b"}, "ticket key"),

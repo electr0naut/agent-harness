@@ -84,7 +84,8 @@ def test_a_valid_data_module_is_left_out_and_listed(repo, text):
         'export  default {"a": 1};\n',
         'module.exports = {"a": 1};\n',
         '﻿export default {"a": 1};\n',
-        "export default " + "[" * 100_000 + "]" * 100_000,
+        # a short id: the text itself as the id is too long for an environment variable
+        pytest.param("export default " + "[" * 100_000 + "]" * 100_000, id="deep-nesting"),
     ],
 )  # fmt: skip
 def test_anything_but_pure_data_is_reviewed(repo, text, capsys):

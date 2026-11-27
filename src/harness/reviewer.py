@@ -26,6 +26,7 @@ from pathlib import Path
 
 from . import (
     HarnessError,
+    copies,
     decisions,
     fixloop,
     hostkit,
@@ -838,6 +839,20 @@ class Runner:
                         f"{proof.get('finding_id')} {state} after the fix pass"
                     )
 
+    def verify_copies(self, spec_on: bool) -> dict | None:
+        """What this review reads from the host copies (commit and design sha256), checked against
+        the record. A mismatch blocks `needs_input`. With the spec pass on, every spec document
+        must be the recorded copy: an unrecorded one would be unverified."""
+        name = self.repo.name
+        used = copies.verify(self.cfg, name, self.trusted_root)
+        if used is None:
+            return None
+        if spec_on:
+            for raw in self.cfg.get("review", {}).get("spec_docs", []):
+                if Path(raw).expanduser().resolve() != Path(used["design"]).resolve():
+                    raise copies.CopyError(f"spec document {raw!r} is not the recorded copy")
+        return {k: used[k] for k in ("commit", "design_sha256", "hidden_files")}
+
     # --- the whole review of one card ---
     def review(self, key: str, run_dir: Path) -> dict:
         self.repo, self.head, base = read_run_files(
@@ -851,6 +866,8 @@ class Runner:
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         plan = review_diff(self.tr, base, self.sha, self.cfg)  # raises DiffTooLarge: a block
         spec_on = bool(self.cfg.get("review", {}).get("spec_pass", False))
+        # D19: the host copies this review reads must match their record; checked before any spend
+        used_copies = self.verify_copies(spec_on)
         ticket_text, spec_docs = "", []
         if spec_on:  # host-only inputs, read before anything is spent; missing means a block
             ticket_text = specs.read_ticket(key, self.trusted_root)
@@ -932,6 +949,7 @@ class Runner:
             "diff_chars": plan["diff_chars"],
             "excluded": plan["excluded"],
             "chunks": n_chunks,
+            "copies": used_copies,
             "spec_pass": {
                 "ran": spec_on,
                 "docs": [name for name, _ in spec_docs],
@@ -984,7 +1002,7 @@ class Runner:
         threading.Thread(target=beat, daemon=True).start()
         try:
             report = self.review(key, self.kit / "work" / "runs" / key)
-        except (RunFileError, specs.SpecInputError, fixloop.StillBroken) as exc:
+        except (RunFileError, specs.SpecInputError, copies.CopyError, fixloop.StillBroken) as exc:
             stop.set()
             self.kanban(["block", cid, "--kind", "needs_input", f"reviewer runner: {exc}"])
             return f"blocked {cid}"
@@ -1135,7 +1153,7 @@ def apply_decisions(cfg: dict) -> None:
         s = decisions.settings(cfg)
         if s is None:
             return
-        applier = decisions.Applier(hermes_kanban, KIT, s, clear_attempt)
+        applier = decisions.Applier(hermes_kanban, KIT, s, clear_attempt, cfg=cfg)
         decisions.run_pass(applier, decisions.gh_poster(s))
     except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f"decisions skipped: {exc}", file=sys.stderr)

@@ -193,3 +193,23 @@ dir = "docs/agent-harness/decisions"
 work_repo = "fix-lens"
 pr = 47
 pr_repo = "electr0naut/product-design"
+
+# D19: where the host copies of a repository's design and hidden tests come from. The runner writes
+# them only from a `refresh_copies` decision, from the named commit of the [decisions] branch, and
+# every review and acceptance run checks them against the recorded sha256. Destinations are under
+# the host-only state folder. `reading_copies` are container paths where workers read the design;
+# each profile's `~` is its own folder.
+[copies.fix-lens]
+design = "docs/agent-harness/fix-lens/technical-design.md"
+design_to = "specs/fix-lens/technical-design.md"
+hidden = "docs/agent-harness/fix-lens/acceptance"
+hidden_to = "acceptance/fix-lens"
+hidden_glob = "*.test.js"
+history = "acceptance-history/fix-lens.json"
+reading_container = "hermes"
+reading_copies = [
+    "/srv/lab/agent-harness/work/specs/fix-lens/technical-design.md",
+    "/opt/data/.local/state/agent-harness/specs/fix-lens/technical-design.md",
+    "/opt/data/.hermes/profiles/implementer/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
+    "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
+]

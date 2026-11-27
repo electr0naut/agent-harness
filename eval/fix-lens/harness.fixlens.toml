@@ -33,8 +33,9 @@ diff_exclude = ["src/dictionary/*.json", "src/dictionary/LICENSE", "vendor/**"]
 # the committed file is nothing but `export default <JSON object or array>;`; otherwise it is reviewed.
 data_modules = ["src/dictionary/fix42.js", "src/dictionary/fix44.js"]
 # D10: a second Claude pass reads the diff against the full ticket text (recorded by the loader) and
-# these design documents. Both are host-only state: the deploy copies the design here from the
-# reviewed product-design repo; nothing under the kit folder is accepted.
+# these design documents. Both are host-only state: the design is written by a `refresh_copies`
+# decision from a named commit ([copies.fix-lens] in harness.host.toml) and checked against its
+# recorded sha256 before every review; nothing under the kit folder is accepted.
 spec_pass = true
 spec_docs = ["~/.local/state/agent-harness/specs/fix-lens/technical-design.md"]
 prove_cmd = "docker exec --user hermes --workdir {cwd} hermes node_modules/.bin/vitest run {{file}} -t {{name_re}} --reporter=junit --outputFile={xml}"

@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import HarnessError, keys
+from . import HarnessError, keys, mutation
 from .loader import create_card, write_rule
 from .trusted import TRUSTED_ROOT
 
@@ -449,6 +449,9 @@ def request_fix(
         if src.exists():
             shutil.copyfile(src, run / f"{name}-{n}.json")
             src.unlink()
+    log = run / mutation.LOG_NAME  # D19: the first run's mutation output is kept as well
+    if log.is_file() and not log.is_symlink():
+        shutil.copyfile(log, run / f"mutation-output-{n}.log")
     (run / f"fix-{n}.json").write_text(
         json.dumps({"retry": n, "trigger": trigger, "feedback": _clip(feedback)}, indent=2) + "\n"
     )

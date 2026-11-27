@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import HarnessError, fixloop, keys, trusted
+from . import HarnessError, acceptance, copies, fixloop, keys, trusted
 from .gates import GIT_SAFE
 from .loader import create_card
 
@@ -40,7 +40,10 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     "reset_attempt": (),
     "hold": (),
     "release": (),
+    "retire_hidden": ("tests",),
+    "refresh_copies": ("commit",),
 }
+LISTS = ("files", "tests")  # the fields that are lists of strings
 
 
 @dataclass
@@ -158,7 +161,7 @@ def parse(text: str, decision_id: str) -> dict:
     if extra:
         raise HarnessError(f"unexpected field(s) for {action}: {', '.join(extra)[:80]}")
     for f in need:
-        if f != "files" and not (isinstance(d[f], str) and d[f].strip()):
+        if f not in LISTS and not (isinstance(d[f], str) and d[f].strip()):
             raise HarnessError(f"{f} must be a non-empty string")
     if d["id"] != decision_id:
         raise HarnessError(f"id {d['id'][:40]!r} does not match the file name")
@@ -167,10 +170,11 @@ def parse(text: str, decision_id: str) -> dict:
         raise HarnessError("card is not a card id")
     if "head" in d and not re.fullmatch(r"[0-9a-f]{40}", d["head"]):
         raise HarnessError("head must be a 40-character commit sha")
-    if "files" in d and not (
-        isinstance(d["files"], list) and all(isinstance(x, str) and x for x in d["files"])
-    ):
-        raise HarnessError("files must be a list of paths")
+    for f in LISTS:
+        if f in d and not (isinstance(d[f], list) and all(isinstance(x, str) and x for x in d[f])):
+            raise HarnessError(f"{f} must be a list of strings")
+    if "commit" in d and not re.fullmatch(r"[0-9a-f]{40}", d["commit"]):
+        raise HarnessError("commit must be a 40-character commit sha")
     return d
 
 
@@ -198,15 +202,54 @@ class Applier:
         s: Settings,
         clear_attempt: Callable[[str], None],
         root: Path | None = None,
+        cfg: dict | None = None,
+        reading_writer: copies.ReadingWriter | None = None,
     ):
         self.kanban, self.kit, self.s, self.root = kanban, kit, s, root
         self.clear_attempt = clear_attempt
+        self.cfg, self.reading_writer = cfg or {}, reading_writer
+        self.bare: Path | None = None  # the fetched mirror of the review branch, set by run_pass
 
     def _base(self) -> str:
         return trusted.trusted_main(trusted.trusted_repo(Path(self.s.work_repo), self.root))
 
     def apply(self, d: dict) -> str:
         return getattr(self, "_" + d["action"])(d)
+
+    def deferred(self, d: dict) -> str | None:
+        """Why `d` cannot be applied yet (it stays unrecorded and is tried on a later pass)."""
+        if d["action"] != "refresh_copies":
+            return None
+        name = self.s.work_repo
+        busy = [
+            c["title"]
+            for c in _cards(self.kanban)
+            if c.get("status") == "running"
+            and str(c.get("workspace_path") or "").rstrip("/").endswith(f"/work/{name}")
+        ]
+        return f"a {name} card is running ({busy[0]})" if busy else None
+
+    def _table(self) -> copies.Table:
+        t = copies.table(self.cfg, self.s.work_repo)
+        if t is None:
+            raise HarnessError(f"no [copies.{self.s.work_repo}] table in the reviewed config")
+        return t
+
+    def _retire_hidden(self, d: dict) -> str:
+        path = copies.home(self.root) / self._table().history
+        n = acceptance.retire(path, d["tests"], d["id"], d["reason"])
+        return f"retired {n} hidden test(s) from the {self.s.work_repo} history"
+
+    def _refresh_copies(self, d: dict) -> str:
+        t = self._table()
+        writer = self.reading_writer or copies.docker_writer(t.reading_container)
+        out = copies.refresh(
+            t, self.s.work_repo, self.bare, REF, d["commit"], d["id"], writer, root=self.root
+        )
+        return (
+            f"refreshed the {self.s.work_repo} copies from {out['commit'][:12]}: design "
+            f"sha256 {out['design_sha256'][:12]}, {out['hidden_files']} hidden test files"
+        )
 
     def _unblock_once(self, d: dict) -> str:
         card = next((c for c in _cards(self.kanban) if c.get("id") == d["card"]), None)
@@ -269,7 +312,7 @@ def run_pass(
     """Fetch, then apply every decision not yet recorded. Returns [(id, line)]."""
     s, root = applier.s, applier.root
     state = read_state(root)  # corrupt: raises, nothing is applied
-    bare = fetch(s, root)
+    bare = applier.bare = fetch(s, root)
     done: list[tuple[str, str]] = []
     for did, path, size in list_files(bare, s):
         if did in state:
@@ -281,6 +324,10 @@ def run_pass(
         except HarnessError as exc:
             status, text = "rejected", str(exc)
         else:
+            why = applier.deferred(decision)
+            if why:  # later ids wait too: decisions are applied in order
+                log(f"decision deferred {did}: {why}; it and any later one wait")
+                break
             # recorded before acting: a crash may lose a decision, but never applies it twice
             state[did] = {"status": "applying", "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
             write_state(state, root)
