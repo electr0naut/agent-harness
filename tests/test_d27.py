@@ -343,8 +343,10 @@ def test_a_waiting_card_that_is_still_listed_as_ready_is_not_reviewed(world):
 
     rig.board.__class__ = DoesNotStick
     rig.board.card["status"] = "ready"
+    claims = rig.board.verbs().count("claim")
     assert rig.run() == "waiting for Claude (1)"
-    assert "claim" not in rig.board.verbs()[-3:] and rig.claude.calls == 1 and not rig.landed()
+    assert rig.board.verbs().count("claim") == claims
+    assert rig.claude.calls == 1 and not rig.landed()
 
 
 def test_limits_without_a_reset_keep_waiting_for_as_long_as_it_takes(world):
