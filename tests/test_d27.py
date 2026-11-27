@@ -338,6 +338,19 @@ def test_limits_without_a_reset_keep_waiting_for_as_long_as_it_takes(world):
     assert rig.run() == "completed t_9"
 
 
+def test_every_new_next_try_reaches_state_md_but_only_the_start_alerts(world):
+    rig = Rig(world, ClaudeLimit("429"), ClaudeLimit("429"))
+    rig.run()
+    first = rig.events[-1]
+    rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    rig.run()
+    assert len(rig.events) == 2 and rig.events[-1] != first and "next try" in rig.events[-1]
+    assert len(rig.alerts) == 1
+    rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
+    rig.run()
+    assert rig.events[-1] == "PRC-1: the wait for Claude ended"
+
+
 def test_a_wait_over_six_hours_alerts_once_more_and_only_once(world):
     rig = Rig(world, ClaudeLimit("usage limit", T0 + 30 * 3600))
     rig.run()
