@@ -12,7 +12,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from . import HarnessError, fixloop, repos, trusted
+from . import HarnessError, fixloop, loader, repos, specs, trusted
 from .gates import run_cmd
 from .reviewer import (
     KIT,
@@ -44,6 +44,17 @@ def gates_command(
     )
 
 
+def check_ticket_file(run: Path, key: str, root: Path | None) -> None:
+    """The roles read the ticket from the run folder, which a worker can write. A file that is no
+    longer the host's ticket means the plan or the code may answer another text."""
+    path = run / "ticket.md"
+    if not path.exists() and not path.is_symlink():
+        return  # a ticket loaded before the file existed
+    ticket = loader.parse_ticket_text(specs.read_ticket(key, root), f"the host's {key}.md")
+    if path.is_symlink() or path.read_text() != loader.ticket_text(ticket):
+        raise RunFileError("ticket.md in the run folder is not the ticket the host holds")
+
+
 def failing_fields(report: dict) -> str:
     keys = [k for k, v in report.items() if k != "passed" and v not in (True, [], {}, None, "")]
     return ", ".join(f"{k}={json.dumps(report[k])[:120]}" for k in keys[:8]) or "see gates.json"
@@ -72,6 +83,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
             run, key, runner.kit, runner.default_repo, tuple(repos.registry(runner.base_cfg))
         )
         runner.attach(repo, head)
+        check_ticket_file(run, key, runner.trusted_root)
         if not trusted.has_commit(runner.tr, base):
             raise RunFileError("base.txt names a commit that is not in the repository")
         tmain = trusted.trusted_main(runner.tr)

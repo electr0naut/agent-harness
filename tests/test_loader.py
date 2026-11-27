@@ -99,6 +99,18 @@ def test_cli_exits_2_on_unreadable_ticket(tmp_path):
     assert main([str(tmp_path / "missing.md")]) == 2
 
 
+def test_load_writes_the_whole_ticket_where_the_card_text_says_it_is(tmp_path):
+    from dataclasses import replace
+
+    from harness.loader import ticket_text
+
+    t = replace(ticket("PRC-1", 1), body="\n".join(f"line {n} " + "x" * 90 for n in range(80)))
+    load([t], FakeKanban(), Path("/repo"), kit=tmp_path)
+    path = tmp_path / "work" / "runs" / "PRC-1" / "ticket.md"
+    assert len(t.body) > 4096 and path.read_text() == ticket_text(t)
+    assert str(path) in (tmp_path / "work" / "cards" / "PRC-1" / "triage.md").read_text()
+
+
 def test_planner_and_implementer_cards_demand_full_node_ids(tmp_path):
     load([ticket("PRC-1", 1)], FakeKanban(), Path("/repo"), kit=tmp_path)
     for stage in ("planner", "implementer"):

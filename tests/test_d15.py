@@ -22,6 +22,7 @@ class Board:
     def __init__(self):
         self.cards = {}
         self.calls = []
+        self.shown = {}
         for cid, title, status in (
             ("t_aaaa1111", "FXL-1B · gatekeeper", "blocked"),
             ("t_bbbb2222", "FXL-1B · reviewer", "todo"),
@@ -33,6 +34,8 @@ class Board:
         verb = args[0]
         if verb == "list":
             return json.dumps(list(self.cards.values()))
+        if verb == "show":
+            return json.dumps(self.shown.get(args[1], {"parents": []}))
         self.calls.append(args)
         if verb == "unblock":
             self.cards[args[1]]["status"] = "ready"

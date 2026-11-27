@@ -31,8 +31,10 @@ from . import (
     keys,
     loader,
     pipeline,
+    queue,
     rerun,
     signing,
+    specs,
     trusted,
 )
 from .gates import GIT_SAFE
@@ -56,6 +58,7 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     "refresh_copies": ("commit",),
     "load_tickets": ("tickets", "commit"),  # D25
     "rerun_mutation": (),  # D25
+    "refresh_cards": (),
 }
 LISTS = ("files", "tests", "tickets")  # the fields that are lists of strings
 MAX_LINE = 400
@@ -365,6 +368,56 @@ class Applier:
         self.clear_attempt(d["card"])
         self.kanban(["unblock", d["card"]])
         return f"unblocked {d['card']} ({card['title']})"
+
+    def _refresh_cards(self, d: dict) -> str:
+        """For a ticket loaded before the roles read `ticket.md`: write that file from the host's
+        copy of the ticket, give every stage card that has not run to its end the card text of
+        today, and put the ticket back behind the one before it in the queue (a ticket blocked at
+        triage is skipped by the queue, which is how it lost that link)."""
+        key = d["key"]
+        cards = _cards(self.kanban)
+        mine = [c for c in cards if str(c.get("title", "")).startswith(f"{key} · ")]
+        if not mine:
+            raise HarnessError(f"{key} has no stage card on the board")
+        busy = [c["title"] for c in mine if c.get("status") == "running"]
+        if busy:
+            raise HarnessError(f"a card of {key} is running: {', '.join(busy)}")
+        ticket = loader.parse_ticket_text(specs.read_ticket(key, self.root), f"the host's {key}.md")
+        run = self.kit / "work" / "runs" / key
+        try:
+            repo = Path((run / "repo.txt").read_text().strip())
+        except OSError as exc:
+            raise HarnessError(f"{key} has no repo.txt in its run folder: {exc}") from exc
+        loader.write_ticket_file(ticket, self.kit)
+        edited = []
+        for stage in loader.STAGES:
+            card = _one(mine, f"{key} · {stage}")
+            if card is None or card.get("status") not in ("todo", "ready", "blocked"):
+                continue
+            body = loader.stage_body(stage, ticket, repo, self.kit)
+            self.kanban(["edit", card["id"], "--body", body])
+            edited.append(stage)
+        out = f"ticket.md written for {key}; card text replaced on: {', '.join(edited) or 'none'}"
+        triage = _one(mine, f"{key} · triage")
+        before = self._queue_predecessor(key, cards)
+        if triage and before and triage.get("status") in ("todo", "blocked"):
+            parents = json.loads(self.kanban(["show", triage["id"], "--json"])).get("parents", [])
+            if before["id"] not in parents:
+                self.kanban(["link", before["id"], triage["id"]])
+                out += f"; triage waits on '{before['title']}' again"
+        return out
+
+    def _queue_predecessor(self, key: str, cards: list[dict]) -> dict | None:
+        """The open card that ends the ticket before `key` in the queue, if there is one."""
+        path = queue.queue_path(self.root)
+        if not path.exists():
+            return None
+        order = [t["key"] for t in json.loads(path.read_text())]
+        if key not in order or order.index(key) == 0:
+            return None
+        prev = order[order.index(key) - 1]
+        card = _one(cards, gate_title(prev)) or _one(cards, f"{prev} · scribe")
+        return card if card and card.get("status") != "done" else None
 
     def _approve_test_edit(self, d: dict) -> str:
         e = fixloop.record_test_edit_approval(

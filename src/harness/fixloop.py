@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from . import HarnessError, keys, mutation
-from .loader import create_card, write_rule
+from .loader import create_card, ticket_rule, write_rule
 from .trusted import TRUSTED_ROOT
 
 MAX_FEEDBACK_CHARS = 12000
@@ -369,7 +369,8 @@ def _clip(feedback: dict) -> dict:
 def _common(key: str, repo: Path, run: Path) -> str:
     return (
         f"Ticket {key}, fix pass. Work folder: {run}. Repository: {repo} (local only; never push, "
-        f"never add a remote).\n{write_rule('implementer')}\nFinish by calling kanban_complete "
+        f"never add a remote).\n{ticket_rule(run)}{write_rule('implementer')}\n"
+        "Finish by calling kanban_complete "
         "with a short summary and the stage's JSON as metadata, or kanban_block with a reason.\n\n"
     )
 

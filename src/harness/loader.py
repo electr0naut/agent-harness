@@ -1,14 +1,17 @@
 """Ticket loader: turns tickets/*.md into Kanban cards (HERMES_ORCHESTRATION B3). Stdlib only.
 
-Per ticket, in dependency order: a parent card holding the ticket text (completed at once so its text
-reaches the stage cards as "Parent task results"), then six stage cards chained with --parent. The first
-stage card also waits on the last card of every ticket in `blocked_by`.
+Per ticket, in dependency order: a parent card holding the ticket text, then six stage cards chained
+with --parent. The first stage card also waits on the last card of every ticket in `blocked_by`.
+
+The roles read the ticket from `work/runs/<KEY>/ticket.md`. The parent card's result reaches a stage
+card too, as "Parent task results", but Hermes cuts that field at 4 KB, so it is not the source.
 """  # noqa: E501
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -131,12 +134,41 @@ def write_rule(profile: str) -> str:
     )
 
 
+def ticket_text(t: Ticket) -> str:
+    """What `work/runs/<KEY>/ticket.md` holds: the title and the whole body."""
+    return f"# {t.key}: {t.title}\n\n{t.body}\n"
+
+
+def write_ticket_file(t: Ticket, kit: Path = KIT) -> Path:
+    """Write the ticket where the roles read it. The run folder is writable from the container, so
+    neither it nor the file may be a symlink."""
+    run = kit / "work" / "runs" / t.key
+    run.mkdir(parents=True, exist_ok=True)
+    if run.is_symlink() or run.resolve() != (kit / "work" / "runs").resolve() / t.key:
+        raise HarnessError(f"the run folder of {t.key} is a symlink; refusing to write into it")
+    path = run / "ticket.md"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(ticket_text(t))
+    return path
+
+
+def ticket_rule(run: Path) -> str:
+    return (
+        f"The whole ticket is the file {run}/ticket.md. Read it with the file tool from its first "
+        "line to its last before anything else, in several reads if one does not return all of "
+        "it. The copy in the parent task results is cut short: never work from it, and never "
+        "block because that copy is cut.\n"
+    )
+
+
 def stage_body(stage: str, t: Ticket, repo: Path, kit: Path = KIT) -> str:
     run = kit / "work" / "runs" / t.key
     sch = kit / "schemas"
     collect_text, id_example, id_kind = test_id_text(kit, repo)
     common = (
-        f"Ticket {t.key}: {t.title}. The ticket text is in the parent task results.\n"
+        f"Ticket {t.key}: {t.title}.\n"
+        f"{ticket_rule(run)}"
         f"Work folder for this ticket's JSON files: {run} (create it if missing).\n"
         f"Fixture repository: {repo} (local only; never push, never add a remote).\n"
         f"{write_rule(stage)}\n"
@@ -260,7 +292,8 @@ def load(
         rdir = kit / "work" / "runs" / t.key  # the runner reads the repository from here
         rdir.mkdir(parents=True, exist_ok=True)
         (rdir / "repo.txt").write_text(f"{repo}\n")
-        (tdir / "ticket.md").write_text(f"# {t.key}: {t.title}\n\n{t.body}\n")
+        write_ticket_file(t, kit)
+        (tdir / "ticket.md").write_text(ticket_text(t))
         ids["ticket"] = create_card(
             kanban, f"{t.key}: {t.title}", tdir / "ticket.md", f"{t.key}:ticket"
         )
