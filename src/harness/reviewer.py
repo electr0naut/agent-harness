@@ -1010,6 +1010,7 @@ class Runner:
             status = board.get(cid)
             if status not in ("scheduled", "ready", "running"):
                 del waits[cid]  # archived, blocked or completed by someone else
+                self.events.append(f"{wait['key']}: the wait for Claude ended (card {status})")
                 changed = True
                 continue
             if (
@@ -1035,8 +1036,10 @@ class Runner:
 
     def _forget_wait(self, cid: str) -> None:
         waits = claude_wait.read(self.trusted_root)
-        if waits.pop(cid, None) is not None:
+        wait = waits.pop(cid, None)
+        if wait is not None:
             claude_wait.write(waits, self.trusted_root)
+            self.events.append(f"{wait['key']}: the wait for Claude ended")
 
     def _park(self, cid: str, key: str, step: claude_wait.Step) -> str:
         """Record the wait, take the card off the ready list without blocking it, and give it its
@@ -1050,10 +1053,10 @@ class Runner:
         save_attempts(self.kit, seen)
         said = f"{key}: the review is {claude_wait.describe(step.wait)}"
         self.kanban(["schedule", cid, said])
-        if step.started:
-            self.events.append(said)
-            if step.wait["kind"] == "limit":
-                self._alert(said)
+        # every time, so that STATE.md never shows a "next try" that has passed
+        self.events.append(said)
+        if step.started and step.wait["kind"] == "limit":
+            self._alert(said)  # one when a wait starts, not one per try
         print(f"{said} ({step.wait['why']})")
         return f"waiting {cid}"
 
