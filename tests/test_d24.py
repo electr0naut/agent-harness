@@ -188,4 +188,7 @@ def test_the_reviewed_table_matches_the_order():
             "acc-presentation.test.js", "acc-performance.test.js",
         ],
         "FXL-20": ["acc-paging.test.js"], "FXL-21": ["acc-pager.test.js"],
+        "FXL-22": ["acc-parties.test.js"], "FXL-23": ["acc-executions.test.js"],
+        "FXL-24": ["acc-restart.test.js"], "FXL-25": ["acc-single-byte.test.js"],
+        "FXL-26": ["acc-pick.test.js"],
     }}  # fmt: skip

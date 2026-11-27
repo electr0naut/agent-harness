@@ -146,6 +146,11 @@ def test_a_timeout_is_a_limit_only_if_a_rejection_had_been_seen():
         interpret(None, stream(rejected()) + "\n{half a li", "")
 
 
+def test_a_timed_out_call_with_a_whole_good_result_is_not_a_success():
+    with pytest.raises(ClaudeFault, match="timed out"):
+        interpret(None, stream(ALLOWED, GOOD), "")
+
+
 # --- the real call, against a stand-in program ---
 
 
