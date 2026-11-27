@@ -6,7 +6,7 @@ import json
 import subprocess
 import time
 
-from . import HarnessError, publish, records, trusted
+from . import HarnessError, acceptance, publish, records, trusted
 from .gates import GIT_SAFE
 
 _USAGE = (
@@ -137,7 +137,8 @@ def ticket_report(ctx, entry: dict) -> tuple[str, str]:
     notes = []
     if entry["held"]:
         notes.append(
-            f"**The queue holds** on a hidden regression. Nothing after {key} starts until a "
+            f"**The queue holds** ({acceptance.hold_reason(result)}). Nothing after {key} starts "
+            "until a "
             f"`release` decision for {key} (or for a `hold before` card)."
         )
     if result.get("gate_was_open"):
@@ -220,11 +221,13 @@ def queue_ticket(ctx, entry: dict) -> None:
     files = {f"{tg.folder}/{key}.md": md}
     if patch:
         files[f"{tg.folder}/{key}.patch"] = patch
-    state = (
+    why = acceptance.hold_reason(entry["result"])
+    held = (  # a plain regression reads as before; D24's reason names the files and counts
         "landed, but the hidden suite REGRESSED; the queue holds"
-        if entry["held"]
-        else "completed on the trusted main"
+        if why == "hidden regression"
+        else f"landed, but the queue HOLDS ({why})"
     )
+    state = held if entry["held"] else "completed on the trusted main"
     publish.enqueue(
         tg, f"ticket-{entry['gate']}", files, f"{entry['repo']} {key}: evidence",
         f"{key} {state}: patch and evidence in {tg.folder}/{key}.md", root=ctx.root,

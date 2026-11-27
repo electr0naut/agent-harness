@@ -214,6 +214,16 @@ reading_copies = [
     "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
 ]
 
+# D24: ticket -> the hidden test files that must pass in full once it has landed, from
+# fix-lens/acceptance/README.md. If one does not, the gate stays shut as for a regression, until a
+# `release` decision. A ticket that is not listed is judged for regressions only. A listed file
+# that is not in the host copy stops the acceptance run, and the gate stays shut.
+[expected_hidden.fix-lens]
+FXL-14 = ["acc-presentation.test.js"]
+FXL-15 = ["acc-order-story.test.js"]
+FXL-16 = ["acc-trades.test.js"]
+FXL-17 = ["acc-filters.test.js"]
+
 # D20: the runner finishes tickets itself. The loader puts an unassigned `accept <KEY>` card after
 # each ticket's scribe; whatever follows waits on it, and only the runner completes it, after the
 # hidden suite has run (src/harness/pipeline.py).
