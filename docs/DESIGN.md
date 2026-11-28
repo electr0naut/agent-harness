@@ -5,7 +5,7 @@ Companion file: `BUILD_SPEC.md` (what to build, in order, with acceptance checks
 
 ## 1. Goal
 
-Push Jira tickets through GitLab one at a time, in dependency order, so that each merge request is:
+Push tickets through the code host one at a time, in dependency order, so that each merge request is:
 
 - reviewed enough to catch critical bugs,
 - free of regressions,
@@ -77,7 +77,7 @@ Jira (or local tickets/)
   -> review     [sonnet finder -> other-lab refuter -> sonnet prover -> harness runs the proof]
   -> fix loop   (max 2) -> escalate to a human with a summary
   -> handoff    [haiku scribe]  handoff.md + wiki update
-  -> MR with an evidence table -> human review -> merge (merge train on Premium)
+  -> MR with an evidence table -> human review -> merge (through a merge queue where the code host has one)
 ```
 
 | Stage | Runs as | Model | Input | Output | Stops when |
@@ -156,7 +156,7 @@ How routing is enforced:
    passes on base does not test the change, so it is flagged for deletion.
 3. **AC coverage gate.** Every criterion has at least one valid FAIL_TO_PASS test.
 4. **PASS_TO_PASS gate.** The affected existing tests must still pass. The full suite runs before merge
-   (or in the merge train).
+   (or in the merge queue).
 5. **Test budget.** When the count goes over `k` per criterion, or tests are flagged, the Haiku test critic
    prunes against Kent Beck's Test Desiderata (behavioural, structure-insensitive, specific,
    deterministic) [P4]. The gates then run again.
@@ -222,7 +222,7 @@ Rules:
 
   The human reviewer reads evidence, not a wall of comments.
 
-## 10. Ticket order and GitLab
+## 10. Ticket order and the code host
 
 - **Order.**
   - The queue is a topological sort over Jira "Blocks" links, with rank breaking ties. A cycle is an error
@@ -234,13 +234,13 @@ Rules:
   the scope has to be bounded, and the blockers have to be done. If not, the ticket gets a Jira comment with
   questions, and no implementation tokens are spent. Atlassian's guidance on writing tickets for agents
   supports this [V3]. Keep tickets small: spec-driven tools turn large specs into review burden [P5].
-- **GitLab Premium or Ultimate.** MR dependencies block a dependent merge request until its dependencies
-  merge. Merge trains test each merge request against the ones ahead of it [T3].
-- **GitLab Free.** The driver serialises the work: one open MR at a time, and the full suite on the
-  rebased branch before merge.
-- **CI.** Claude Code's GitLab CI/CD integration is in beta and maintained by GitLab. It supports an API
-  key, Bedrock through OIDC, and Vertex through workload identity [C4]. The harness only needs `claude -p`
-  inside your image.
+- **A code host with merge request dependencies and a merge queue.** Dependencies block a dependent merge
+  request until the ones it depends on merge. The queue tests each merge request against the ones ahead
+  of it.
+- **A code host without them.** The driver serialises the work: one open MR at a time, and the full suite
+  on the rebased branch before merge.
+- **CI.** The harness needs nothing from the code host's CI beyond a job that runs your image: it only
+  needs `claude -p` inside it.
 
 ## 11. Budget controls
 
@@ -332,7 +332,7 @@ setup may have them as well:
 - **Other tools:**
   - cargo-mutants `--in-diff`;
   - whether Gemini CLI reads `AGENTS.md`;
-  - the GitLab merge-train and MR-dependency API calls;
+  - the code host's merge-queue and MR-dependency API calls;
   - Jira "Blocks" link direction on your instance (record one issue's JSON as a test fixture);
   - Jira Data Center differences: it uses `/rest/api/2/search` and wiki-markup descriptions.
 
@@ -363,7 +363,6 @@ Retrieved during this research unless marked "(not re-fetched)".
 - [C1] Claude Code, Subagents: https://code.claude.com/docs/en/sub-agents
 - [C2] Claude Code, Hooks: https://code.claude.com/docs/en/hooks
 - [C3] Claude Code, CLI reference: https://code.claude.com/docs/en/cli-reference (also model configuration: https://code.claude.com/docs/en/model-config)
-- [C4] Claude Code, GitLab CI/CD: https://code.claude.com/docs/en/gitlab-ci-cd
 - [A1] Anthropic, Effective harnesses for long-running agents: https://anthropic.com/engineering/effective-harnesses-for-long-running-agents
 - [A2] Anthropic, Effective context engineering for AI agents: https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents (not re-fetched)
 - [A3] Anthropic, How we built our multi-agent research system: https://www.anthropic.com/engineering/multi-agent-research-system (not re-fetched)
@@ -380,7 +379,6 @@ Retrieved during this research unless marked "(not re-fetched)".
 - [R4] Jimenez et al., SWE-bench (ICLR 2024): https://www.swebench.com (not re-fetched)
 - [T1] StrykerJS incremental mode: https://stryker-mutator.io/docs/stryker-js/incremental/
 - [T2] Atlassian, Run JQL search query using Jira Cloud REST API: https://confluence.atlassian.com/jirakb/run-jql-search-query-using-jira-cloud-rest-api-1289424308.html
-- [T3] GitLab merge trains: https://docs.gitlab.com/ci/pipelines/merge_trains/ and MR dependencies: https://docs.gitlab.com/user/project/merge_requests/dependencies
 - [V1] Augment Code, AI code review accuracy (cites the CodeRabbit study; vendor source): https://www.augmentcode.com/guides/ai-code-review-accuracy
 - [V2] Community gist on Haiku retrieval false negatives (anecdotal): https://gist.github.com/christophermark/da8972564a630ae4583c5d54c481fe3c
 - [V3] Atlassian, Writing tickets for AI agents: https://www.atlassian.com/blog/jira/writing-tickets-for-ai-agents

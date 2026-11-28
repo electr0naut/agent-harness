@@ -117,7 +117,7 @@ agent-harness/
   src/harness/               driver package (M2 to M6)
   schemas/                   JSON Schemas for stage outputs (M2)
   template/                  copied into a target repo by `harness install` (M1)
-    AGENTS.md  CLAUDE.md  ci/gitlab-ci.yml
+    AGENTS.md  CLAUDE.md
     .claude/settings.json  .claude/agents/*.md  .claude/hooks/*.py  .claude/skills/*/SKILL.md
   eval/fixture/              benchmark (M5): repo/, tickets/, hidden/, reference/, variants.toml
   tests/                     pytest suite, including the stub CLIs
@@ -889,7 +889,7 @@ Package: `src/harness/`, run as `python -m harness`. Use `tomllib`, `json`, `sub
 python -m harness --version
 python -m harness install <repo> [--config harness.toml]
 python -m harness queue [--tickets local|jira]
-python -m harness run <KEY>|--all [--profile tiered|baseline] [--stub] [--from <stage>] [--forge local|gitlab] [--tickets local|jira]
+python -m harness run <KEY>|--all [--profile tiered|baseline] [--stub] [--from <stage>] [--forge local|remote] [--tickets local|jira]
 python -m harness gates --base <sha> [--head <sha>] [--ticket <KEY>] [--report <path>]
 python -m harness review --base <sha> [--head <sha>] [--ticket <KEY>] [--mr <iid>] [--post-notes]
 python -m harness eval --profile tiered|baseline [--stub] [--tickets K1,K2] [--max-usd X]
@@ -1284,7 +1284,7 @@ File: `schemas/proof.json`
 | `config.py` | Load and validate `harness.toml` into frozen dataclasses; apply the selected profile | `load(path, profile) -> Config` |
 | `claude.py` | Run one stage agent headless and return a structured result | `run_agent(stage, prompt, cwd, model=None) -> AgentResult` |
 | `tickets.py` | Ticket model, local adapter, dependency ordering | `load_local(dir) -> list[Ticket]`, `order(tickets) -> list[Ticket]` |
-| `forge.py` | Branches, commits, MR text, merge (local forge here; GitLab in M6) | `start(ticket)`, `open_mr(ticket, body)`, `merge(ticket)` |
+| `forge.py` | Branches, commits, MR text, merge (local forge here; a code host in M6) | `start(ticket)`, `open_mr(ticket, body)`, `merge(ticket)` |
 | `pipeline.py` | Per-ticket state machine with resume | `run_ticket(cfg, ticket, profile) -> TicketState` |
 | `stages.py` | Prompt assembly and output handling per stage | one function per stage |
 | `gates.py` | Deterministic gates (M3) | `run_gates(cfg, base, head, implement) -> GateReport` |
@@ -1294,7 +1294,7 @@ File: `schemas/proof.json`
 | `ledger.py` | Append-only JSONL ledger | `record(entry)`, `load(path)` |
 | `wiki.py` | Optional wiki commands | `search(query)`, `update(ticket, handoff)` |
 | `eval.py` | Benchmark runs and reports (M5) | `run_eval(...)`, `run_eval_review(...)`, `compare(...)` |
-| `jira.py`, `gitlab.py` | Adapters (M6) | see M6 |
+| `jira.py`, `forge_remote.py` | Adapters (M6) | see M6 |
 
 Error rule (all modules): an error message states what failed and the value that caused it. Raise
 `HarnessError(message)`, which the CLI prints before exiting with code 2. Never swallow an exception
@@ -2338,7 +2338,7 @@ entry:
 Expect some false failures where hidden tests depend on internal names the agent chose differently.
 Report them separately; do not tune the harness to them.
 
-## 8. M6: Jira, GitLab and CI
+## 8. M6: Jira, the code host and CI
 
 Build this only after M5 shows the targets are met.
 
@@ -2375,66 +2375,34 @@ Build this only after M5 shows the targets are met.
 - **Data Center:** `/rest/api/2/search` with `startAt` paging; descriptions are wiki markup. Implement this
   only if you need it.
 
-### 8.2 `gitlab.py`
+### 8.2 `forge_remote.py`
 
-- **Authentication:** `GITLAB_URL`, `GITLAB_TOKEN` (a project access token with `api` scope) and
-  `GITLAB_PROJECT_ID`.
-- **Create MR:** `POST /api/v4/projects/:id/merge_requests` with `source_branch`, `target_branch`, `title`,
-  `description` and `remove_source_branch: true`.
-- **Notes:** `POST /api/v4/projects/:id/merge_requests/:iid/notes` with `body`.
-- **State:** `GET /api/v4/projects/:id/merge_requests/:iid`, where `state == "merged"` means done.
-- **Premium:** add to a merge train with `POST /api/v4/projects/:id/merge_trains/merge_requests/:iid`.
-  Set MR dependencies in the UI or through the API. Verify both on your instance before relying on them.
-- **Push:** `git push` to a remote URL that carries the token. CI job tokens usually cannot push.
+One adapter per code host, behind the interface of `forge.py`. Whatever the host, it needs these
+operations, each through the host's own API:
 
-File: `template/ci/gitlab-ci.yml`
-```yaml
-# Include from the project's .gitlab-ci.yml. Needs CI/CD variables: HARNESS_IMAGE, ANTHROPIC_API_KEY
-# (masked) or the Bedrock/Vertex variables, GITLAB_TOKEN, and JIRA_* when tickets come from Jira.
-stages:
-  - harness-gates
-  - harness-review
-  - harness-ticket
+- **Authentication:** the host's URL, a project identifier and a token that may open and comment on merge
+  requests, all read from the environment.
+- **Create MR:** source branch, target branch, title and description; the source branch is removed on
+  merge.
+- **Notes:** post a comment on a merge request.
+- **State:** read whether a merge request has merged.
+- **Merge queue and MR dependencies:** use them where the host has them. Verify both on your instance
+  before relying on them.
+- **Push:** `git push` with the token. CI job tokens usually cannot push.
 
-variables:
-  GIT_DEPTH: "0"
+### 8.3 CI jobs
 
-.harness:
-  image: $HARNESS_IMAGE
-  before_script:
-    - python -m harness --version
+Three jobs, written in the syntax of the host's CI. Each runs the harness image and starts with
+`python -m harness --version`. They need the model credentials, the code host token, and `JIRA_*` when
+tickets come from Jira, as masked CI variables.
 
-harness-gates:
-  extends: .harness
-  stage: harness-gates
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - python -m harness gates --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head "$CI_COMMIT_SHA" --report gates.json
-  artifacts:
-    when: always
-    paths:
-      - gates.json
+| Job | When | Command |
+|---|---|---|
+| gates | every merge request pipeline, full history fetched | `python -m harness gates --base <MR base sha> --head <commit sha> --report gates.json`; keep `gates.json` as an artifact even on failure |
+| review | after gates, on merge request pipelines | `python -m harness review --base <MR base sha> --head <commit sha> --mr <MR id> --post-notes` |
+| ticket | when the variable `HARNESS_TICKET` is set | `python -m harness run "$HARNESS_TICKET" --forge remote --tickets jira` |
 
-harness-review:
-  extends: .harness
-  stage: harness-review
-  needs: [harness-gates]
-  # Shadow mode: findings are posted as notes and never fail the pipeline. Remove to start gating.
-  allow_failure: true
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  script:
-    - python -m harness review --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --head "$CI_COMMIT_SHA" --mr "$CI_MERGE_REQUEST_IID" --post-notes
-
-harness-ticket:
-  extends: .harness
-  stage: harness-ticket
-  rules:
-    - if: $HARNESS_TICKET
-  script:
-    - python -m harness run "$HARNESS_TICKET" --forge gitlab --tickets jira
-```
+In shadow mode the review job is allowed to fail: findings are posted as notes and never fail the pipeline.
 
 In merge request pipelines, `review` takes the Jira key from the MR title or source branch
 (`<key_prefix>-<n>`) and loads the criteria from Jira. Without a key, it uses the MR description as the
@@ -2449,7 +2417,7 @@ ticket text.
    - the MR create and note request bodies.
 
 ```bash
-python -m pytest tests/test_jira.py tests/test_gitlab.py -q
+python -m pytest tests/test_jira.py tests/test_forge_remote.py -q
 ```
 
 2. **Read-only dry run against real Jira.** Prints the order and the readiness verdicts; nothing is
@@ -2459,7 +2427,7 @@ python -m pytest tests/test_jira.py tests/test_gitlab.py -q
 python -m harness queue --tickets jira
 ```
 
-3. **Sandbox GitLab project.** Run one fixture ticket end to end with `--forge gitlab`, and check the MR
+3. **Sandbox project on the code host.** Run one fixture ticket end to end with `--forge remote`, and check the MR
    description and the notes.
 
 ## 9. Rollout
