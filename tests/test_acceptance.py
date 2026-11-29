@@ -70,6 +70,18 @@ def test_first_run_reports_per_file_results_and_no_regression(world):
     assert json.loads(hist.read_text())["passed"] == ["tests/test_two.py::test_two"]
 
 
+def test_a_parametrised_file_counts_every_result_in_its_total(world):
+    repo, kit, root, hidden, hist = world
+    (hidden / "test_two.py").write_text(
+        "import pytest\nfrom m import two\n\n\n@pytest.mark.parametrize('n', [1, 2, 3])\n"
+        "def test_two(n):\n    assert two() == 2\n"
+    )
+    s = acceptance.run(CFG, repo, hidden, hist, "T-1", kit, root)
+    by = {f["file"]: f for f in s["files"]}
+    assert by["test_two.py"]["passed"] == 3 and by["test_two.py"]["total"] == 3
+    assert s["passed"] == 3 and s["total"] == 4
+
+
 def test_a_test_that_passed_and_now_fails_is_a_regression_and_stays_flagged(world):
     repo, kit, root, hidden, hist = world
     acceptance.run(CFG, repo, hidden, hist, "T-1", kit, root)

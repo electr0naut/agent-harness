@@ -47,7 +47,7 @@ engine = "mutmut"
 cmd = "/srv/lab/agent-harness/.venv-mutation/bin/mutmut"
 js_cmd = "node_modules/.bin/stryker"
 mutant_timeout_ms = 20000
-time_cap_s = 300
+time_cap_s = 900
 max_survivors_listed = 30
 
 [risk]
@@ -173,7 +173,8 @@ require_trusted_main = true
 max_collect_bytes = 5000000
 # The gates run inside the container as `hermes`, started by the host runner (gatekeeper.host).
 gates_cmd = "docker exec --user hermes hermes /srv/lab/agent-harness/.venv-container/bin/python -m harness.gates --config /srv/lab/agent-harness/harness.toml --repo {repo} --base {base} --head {head} --branch {branch} --overlay {overlay} --implement {implement} --acs {acs} --report {report}"
-cmd_timeout_s = 600
+# longer than mutation.time_cap_s, which runs inside this command
+cmd_timeout_s = 1500
 
 # Set host = true only after `gatekeeper` is removed from kanban.dispatch_profiles (else both would work the card).
 [gatekeeper]

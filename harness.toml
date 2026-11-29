@@ -47,7 +47,7 @@ engine = "mutmut"
 cmd = "/srv/lab/agent-harness/.venv-mutation/bin/mutmut"
 js_cmd = "node_modules/.bin/stryker"
 mutant_timeout_ms = 20000
-time_cap_s = 300
+time_cap_s = 900
 max_survivors_listed = 30
 
 [risk]

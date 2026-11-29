@@ -170,7 +170,8 @@ def run(
             {
                 "file": f.name,
                 "passed": passed,
-                "total": n,
+                # a parametrised test gives several results for one declaration
+                "total": max(n, len(mine)),
                 "import_error": not passed and any(s == "error" for _, s in mine),
             }
         )
