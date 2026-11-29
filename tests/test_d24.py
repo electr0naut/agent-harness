@@ -196,5 +196,7 @@ def test_the_reviewed_table_matches_the_order():
         "FXL-31": ["acc-leftout.test.js"], "FXL-32": ["acc-findings-page.test.js"],
         "FXL-33": ["acc-values.test.js"], "FXL-34": ["acc-leftout-cancelled.test.js"],
         "FXL-35": ["acc-groups.test.js"], "FXL-36": ["acc-group-findings.test.js"],
-        "FXL-37": ["acc-groups-page.test.js"],
+        "FXL-37": ["acc-groups-page.test.js"], "FXL-38": ["acc-sessions.test.js"],
+        "FXL-39": ["acc-sequence.test.js"], "FXL-40": ["acc-repeats.test.js"],
+        "FXL-41": ["acc-resend.test.js"], "FXL-42": ["acc-sessions-page.test.js"],
     }}  # fmt: skip
