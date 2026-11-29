@@ -1298,6 +1298,7 @@ class Runner:
                     print(f"heartbeat for {cid} failed: {exc}", file=sys.stderr)
 
         threading.Thread(target=beat, daemon=True).start()
+        started = time.monotonic()
         try:
             try:
                 report = self.review(key, self.kit / "work" / "runs" / key)
@@ -1331,7 +1332,8 @@ class Runner:
             return f"failed {cid}"
         stop.set()
         self._forget_wait(cid)
-        keep_record(self, key, "review", report)
+        seconds = round(time.monotonic() - started, 1)
+        keep_record(self, key, "review", {**report, "seconds": seconds})
         seen = attempts(self.kit)
         seen.pop(cid, None)  # a finished review is not a failed attempt
         save_attempts(self.kit, seen)

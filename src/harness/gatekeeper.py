@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from . import HarnessError, fixloop, loader, repos, specs, trusted
@@ -122,11 +123,13 @@ def run_gatekeeper_once(runner: Runner) -> str:
         ["claim", cid, "--ttl", str(runner.cfg.get("review", {}).get("claim_ttl_s", 1800))]
     )
     timeout = int(runner.cfg.get("gates", {}).get("cmd_timeout_s", 600))
+    started = time.monotonic()
     try:
         code, out = run_cmd(cmd, runner.kit, timeout)
     except (HarnessError, subprocess.TimeoutExpired, OSError) as exc:
         runner.kanban(["block", cid, "--kind", "transient", f"gatekeeper runner failed: {exc}"])
         return f"failed {cid}"
+    seconds = round(time.monotonic() - started, 1)
     seen = attempts(runner.kit)
     seen.pop(cid, None)
     save_attempts(runner.kit, seen)
@@ -137,7 +140,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
         except ValueError:
             report = None
         if report is not None:
-            keep_record(runner, key, "gates", report)
+            keep_record(runner, key, "gates", {**report, "seconds": seconds})
             if code == 0:
                 try:
                     touched = fixloop.fix_pass_test_violations(runner, key, base, runner.sha)

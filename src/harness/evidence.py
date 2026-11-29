@@ -100,12 +100,47 @@ def _window_start(ctx, entry: dict) -> float:
     return max([entry["loaded_at"], *earlier])
 
 
+def _took(data: dict) -> str:
+    """How long a gates or review run took; older records carry no time."""
+    if "seconds" not in data:
+        return "not recorded"
+    mut = data.get("mutation", {}).get("seconds")
+    return f"{data['seconds']:.0f} s" + (f" (mutation {mut:.0f} s)" if mut is not None else "")
+
+
+def _times(start: float, end: float, runs: list[dict], approvals: list[dict]) -> str:
+    """One row per step in the order they ended, then the two sums a reader wants."""
+    rows = [(start, "the ticket could start", "")]
+    count: dict[str, int] = {}
+    for r in sorted(runs, key=lambda r: r["at"]):
+        count[r["kind"]] = count.get(r["kind"], 0) + 1
+        rows.append((r["at"], f"{r['kind']} run {count[r['kind']]}", _took(r["data"])))
+    rows += [(a["at"], "approval", "") for a in approvals]
+    rows.append((end, "scribe done", ""))
+    table = "\n".join(
+        f"| {name} | {time.strftime('%H:%M:%S', time.gmtime(at))} | {took} |"
+        for at, name, took in sorted(rows)
+    )
+    first = min((r for r in runs if r["kind"] == "gates"), key=lambda r: r["at"], default=None)
+    before = (
+        f"{first['at'] - float(first['data']['seconds']) - start:.0f} s"
+        if first and "seconds" in first["data"]
+        else "not recorded"
+    )
+    return (
+        f"| step | ended (UTC) | took |\n|---|---|---|\n{table}\n\n"
+        f"Before the first gates run (triage, plan, implementation): {before}. "
+        f"Whole ticket: {end - start:.0f} s."
+    )
+
+
 def ticket_report(ctx, entry: dict) -> tuple[str, str]:
     """(markdown, patch). Everything comes from the trusted repository and host-only records."""
     key, since = entry["key"], entry["loaded_at"]
     approvals = records.load(key, "approval", since, ctx.root)
     gates = records.load(key, "gates", since, ctx.root)
-    reviews = [r["data"] for r in records.load(key, "review", since, ctx.root)]
+    review_records = records.load(key, "review", since, ctx.root)
+    reviews = [r["data"] for r in review_records]
     base = approvals[-1]["data"]["base"] if approvals else None
     head = approvals[-1]["data"]["head"] if approvals else None
     tr = trusted.trusted_repo(ctx.kit / "work" / entry["repo"], ctx.root)
@@ -184,6 +219,9 @@ Patch: {source}
 {_models(ctx, start, end)}
 
 Claude on the review(s): **${claude:.4f}**.
+
+## Times
+{_times(start, end, gates + review_records, approvals)}
 
 ## Tier, gates, mutation
 {tier}
