@@ -9,6 +9,7 @@ the report or block it.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -21,9 +22,12 @@ from .reviewer import (
     attempts,
     keep_record,
     pick_card,
+    read_criteria,
     read_run_files,
     save_attempts,
 )
+
+CRITERIA_FILE = "criteria.json"
 
 
 def gates_command(
@@ -39,9 +43,20 @@ def gates_command(
         branch=branch,
         overlay=overlay or repos.NO_OVERLAY,
         implement=run / "implement.json",
-        acs=run / "readiness.json",
+        acs=run / CRITERIA_FILE,
         report=run / "gates.json",
     )
+
+
+def write_criteria(run: Path, acs: list[dict]) -> None:
+    """The file the gates read their criteria from, written by the host just before they run. The
+    run folder is writable by a worker: a file or a link left under this name is removed, never
+    followed."""
+    path = run / CRITERIA_FILE
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps({"acceptance_criteria": acs}, indent=2) + "\n")
 
 
 def check_ticket_file(run: Path, key: str, root: Path | None) -> None:
@@ -84,6 +99,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
         )
         runner.attach(repo, head)
         check_ticket_file(run, key, runner.trusted_root)
+        acs = read_criteria(run, key, runner.trusted_root)
         if not trusted.has_commit(runner.tr, base):
             raise RunFileError("base.txt names a commit that is not in the repository")
         tmain = trusted.trusted_main(runner.tr)
@@ -94,6 +110,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
             runner.cfg, repo, base, runner.sha, run, head,
             str(overlay or runner.kit / repos.NO_OVERLAY),  # absolute: the container's cwd differs
         )  # fmt: skip  # the validated commit, not the branch name
+        write_criteria(run, acs)
     except RunFileError as exc:
         runner.kanban(["block", cid, "--kind", "needs_input", f"gatekeeper runner: {exc}"])
         return f"blocked {cid}"

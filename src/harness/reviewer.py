@@ -402,6 +402,34 @@ def read_run_files(
     return repo, head, base
 
 
+def read_criteria(run_dir: Path, key: str, root: Path | None) -> list[dict]:
+    """The acceptance criteria a gate or a review checks the work against, as {id, text} items.
+
+    From the host's own text of the ticket when it has `- ACn:` items: readiness.json is written by
+    triage, a model, in a folder a worker can write. Without them (a fixture run) from
+    readiness.json, whose shape is checked first.
+    """
+    try:
+        own = specs.ticket_criteria(specs.read_ticket(key, root))
+    except specs.SpecInputError:
+        own = []
+    if own:
+        return own
+    try:
+        data = json.loads((run_dir / "readiness.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise RunFileError(f"readiness.json cannot be read: {exc}") from exc
+    acs = data.get("acceptance_criteria") if isinstance(data, dict) else None
+    if not isinstance(acs, list) or not all(
+        isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("text"), str)
+        for a in acs
+    ):
+        raise RunFileError(
+            "readiness.json does not give acceptance_criteria as a list of {id, text} objects"
+        )
+    return acs
+
+
 def load_schema(name: str, code_root: Path = CODE_ROOT) -> dict:
     return json.loads((code_root / "schemas" / f"{name}.json").read_text())
 
@@ -918,7 +946,7 @@ class Runner:
         self.attach(self.repo, self.head)
         if not trusted.has_commit(self.tr, base):
             raise RunFileError("base.txt names a commit that is not in the repository")
-        acs = json.loads((run_dir / "readiness.json").read_text())["acceptance_criteria"]
+        acs = read_criteria(run_dir, key, self.trusted_root)
         criteria = "\n".join(f"{a['id']}: {a['text']}" for a in acs)
         plan = review_diff(self.tr, base, self.sha, self.cfg)  # raises DiffTooLarge: a block
         spec_on = bool(self.cfg.get("review", {}).get("spec_pass", False))

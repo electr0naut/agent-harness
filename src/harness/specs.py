@@ -7,6 +7,7 @@ ticket's text next to `labels.json`; the spec documents are copied to host-only 
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 from . import HarnessError, keys, risk
@@ -50,6 +51,14 @@ def read_ticket(key: str, root: Path | None = None) -> str:
     if not text.strip():
         raise SpecInputError(f"the host-only text of ticket {key} is empty ({path})")
     return text
+
+
+def ticket_criteria(text: str) -> list[dict]:
+    """The `- ACn: text` items of a ticket's text, each with its indented continuation lines."""
+    return [
+        {"id": m.group(1), "text": " ".join(m.group(2).split())}
+        for m in re.finditer(r"^- (AC\d+): (.*(?:\n[ \t]+\S.*)*)", text, re.M)
+    ]
 
 
 def read_spec_docs(paths: list[str], kit: Path) -> list[tuple[str, str]]:

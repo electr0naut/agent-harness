@@ -8,8 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from harness import HarnessError, reviewer, trusted
-from harness.gatekeeper import failing_fields, gates_command, main_pass, run_gatekeeper_once
+from harness import HarnessError, gates, loader, reviewer, specs, trusted
+from harness.gatekeeper import (
+    failing_fields,
+    gates_command,
+    main_pass,
+    run_gatekeeper_once,
+    write_criteria,
+)
 from harness.reviewer import (
     Runner,
     changed_lines,
@@ -722,6 +728,58 @@ def test_invalid_run_files_never_claim_the_card(world):
     assert run_gatekeeper_once(r) == "blocked t_g"
     assert not [c for c in k.calls if c[0] == "claim"]
     assert "repo.txt" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def record_host_ticket(kit, body):
+    raw = f'+++\nkey = "PRC-1"\ntitle = "t"\nrank = 1\n+++\n{body}\n'
+    specs.record_tickets([loader.parse_ticket_text(raw, "test")], kit.parent / "trusted")
+
+
+def test_ticket_criteria_item_with_continuation_lines_gives_id_and_joined_text():
+    text = (
+        "Acceptance criteria\n- AC0: first line\n  second line\n- AC1: other\n\nAC2: not an item\n"
+    )
+    assert specs.ticket_criteria(text) == [
+        {"id": "AC0", "text": "first line second line"},
+        {"id": "AC1", "text": "other"},
+    ]
+
+
+def test_gatekeeper_malformed_readiness_with_host_ticket_uses_host_criteria(world):
+    kit, _, run, _ = world
+    (run / "readiness.json").write_text(json.dumps({"acceptance_criteria": ["AC0: a"]}))
+    record_host_ticket(kit, "- AC0: a\n  b\n- AC1: c")
+    r, k = gate_runner(world, 0)
+    assert run_gatekeeper_once(r) == "completed t_g"
+    given = json.loads((run / "criteria.json").read_text())["acceptance_criteria"]
+    assert [a["id"] for a in given] == ["AC0", "AC1"]
+
+
+def test_gatekeeper_malformed_readiness_without_host_ticket_blocks_unclaimed(world):
+    (world[2] / "readiness.json").write_text(json.dumps({"acceptance_criteria": ["AC0: a"]}))
+    r, k = gate_runner(world, 0)
+    assert run_gatekeeper_once(r) == "blocked t_g"
+    assert not [c for c in k.calls if c[0] == "claim"]
+    assert "readiness.json" in [c for c in k.calls if c[0] == "block"][0][-1]
+
+
+def test_write_criteria_link_left_in_run_folder_is_not_followed(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("kept")
+    (tmp_path / "criteria.json").symlink_to(target)
+    write_criteria(tmp_path, [{"id": "AC0", "text": "a"}])
+    assert target.read_text() == "kept"
+    assert not (tmp_path / "criteria.json").is_symlink()
+
+
+def test_gates_main_criteria_not_objects_exits_2(tmp_path, capsys):
+    (tmp_path / "c.toml").write_text("")
+    (tmp_path / "i.json").write_text("{}")
+    (tmp_path / "a.json").write_text(json.dumps({"acceptance_criteria": ["AC0"]}))
+    argv = ["--config", "c.toml", "--repo", ".", "--base", "b", "--implement", "i.json"]
+    argv = [str(tmp_path / a) if a.endswith((".toml", ".json")) else a for a in argv]
+    assert gates.main([*argv, "--acs", str(tmp_path / "a.json")]) == 2
+    assert "harness.gates error" in capsys.readouterr().err
 
 
 def test_stale_base_is_refused(world):

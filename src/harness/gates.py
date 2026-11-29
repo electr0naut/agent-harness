@@ -384,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head", default="HEAD")
     ap.add_argument("--branch", help="the head's own branch name when --head is a sha")
     ap.add_argument("--implement", required=True)
-    ap.add_argument("--acs", required=True, help="readiness.json from triage (source of truth)")
+    ap.add_argument("--acs", required=True, help="a JSON file with acceptance_criteria: [{id}]")
     ap.add_argument("--report")
     ap.add_argument("--overlay", help="a per-repository TOML laid over --config (see repos.py)")
     args = ap.parse_args(argv)
@@ -396,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         readiness = json.loads(Path(args.acs).read_text())
         acs = [c["id"] for c in readiness["acceptance_criteria"]]
         report = run_gates(cfg, Path(args.repo), args.base, args.head, implement, acs, args.branch)
-    except (HarnessError, OSError, KeyError, ValueError) as exc:
+    except (HarnessError, OSError, KeyError, TypeError, ValueError) as exc:
         print(f"harness.gates error: {exc}", file=sys.stderr)
         return 2
     mutation.keep_output(report["mutation"], Path(args.report).parent if args.report else None)
