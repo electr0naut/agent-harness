@@ -329,7 +329,7 @@ def run_stryker(
                 "jsonReporter": {"fileName": report},
                 "coverageAnalysis": "perTest",
                 "timeoutMS": int(m.get("mutant_timeout_ms", 20000)),
-                "concurrency": 2,
+                "concurrency": 6,
                 # must stay off: when on, Stryker adds `// @ts-nocheck` to every copied JS file,
                 # so a test that compares committed bytes fails the unmutated run (FXL-8)
                 "disableTypeChecks": False,
