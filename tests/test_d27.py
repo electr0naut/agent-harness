@@ -625,3 +625,108 @@ def test_an_unpark_that_took_but_reported_a_failure_goes_straight_on(world):
     rig.board.deaf["unblock"] = 1
     rig.clock.now = rig.waits()["t_9"]["next_try"] + 1
     assert rig.run() == "completed t_9" and len(rig.alerts) == 1
+
+
+# --- what the calls used: the window each call names, and its cost ---
+
+
+def use_line(at, cost, *infos):
+    return json.dumps({"at": at, "cost_usd": cost, "windows": list(infos)})
+
+
+FIVE = {"status": "allowed", "resetsAt": T0 + 900, "rateLimitType": "five_hour"}
+
+
+def test_windows_keeps_the_last_plain_info_of_each_window():
+    weekly = {"status": "allowed_warning", "resetsAt": 9, "rateLimitType": "seven_day", "x": [1]}
+    late = ALLOWED["rate_limit_info"] | {"status": "allowed_warning"}
+    out = stream(ALLOWED, {"type": "rate_limit_event", "rate_limit_info": weekly}, GOOD)
+    out += "\n" + stream({"type": "rate_limit_event", "rate_limit_info": late})
+    assert claude_wait.windows(out) == [
+        late,
+        {"status": "allowed_warning", "resetsAt": 9, "rateLimitType": "seven_day"},
+    ]
+
+
+def test_a_successful_call_is_noted_with_its_cost_and_window(tmp_path):
+    stand_in(tmp_path, stream(ALLOWED, GOOD | {"total_cost_usd": 0.25}))
+    log = tmp_path / "state" / "claude-use.jsonl"
+    call = reviewer.make_claude({"claude": {"bin": str(tmp_path / "claude")}}, log)
+    call("p", {}, None, None)
+    call("p", {}, None, None)
+    noted = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [(n["cost_usd"], n["windows"]) for n in noted] == [
+        (0.25, [ALLOWED["rate_limit_info"]])
+    ] * 2
+
+
+def test_a_failed_call_is_not_noted(tmp_path):
+    stand_in(tmp_path, stream(rejected(), failed()), code=1)
+    log = tmp_path / "claude-use.jsonl"
+    with pytest.raises(ClaudeLimit):
+        reviewer.make_claude({"claude": {"bin": str(tmp_path / "claude")}}, log)(
+            "p", {}, None, None
+        )
+    assert not log.exists()
+
+
+def test_by_window_sums_the_window_and_the_span(tmp_path):
+    log = tmp_path / "claude-use.jsonl"
+    later = FIVE | {"resetsAt": T0 + 20000, "status": "allowed_warning"}
+    log.write_text(
+        "\n".join(
+            [
+                use_line(T0, 1.0, FIVE),
+                use_line(T0 + 100, 0.5, FIVE),
+                use_line(T0 + 200, 0.25, FIVE),
+                use_line(T0 + 300, 9.0),
+                use_line(T0 + 1000, 2.0, later),
+            ]
+        )
+        + "\n"
+    )
+    first, second = claude_wait.by_window(log, T0 + 50, T0 + 250)
+    assert first == {
+        "type": "five_hour", "resets_at": T0 + 900, "calls": 3, "cost_usd": 1.75,
+        "span_calls": 2, "span_cost_usd": 0.75, "last": FIVE,
+    }  # fmt: skip
+    assert (second["resets_at"], second["calls"], second["span_calls"]) == (T0 + 20000, 1, 0)
+    assert second["last"]["status"] == "allowed_warning"
+
+
+def test_by_window_without_a_log_is_empty_and_a_bad_line_is_named(tmp_path):
+    log = tmp_path / "claude-use.jsonl"
+    assert claude_wait.by_window(log, 0, 1) == []
+    log.write_text(use_line(T0, 1.0, FIVE) + "\n{not json\n")
+    with pytest.raises(HarnessError, match="claude-use.jsonl line 2"):
+        claude_wait.by_window(log, 0, 1)
+
+
+def test_window_line_says_the_window_its_use_and_what_else_the_cli_said():
+    row = {
+        "type": "five_hour", "resets_at": T0, "calls": 3, "cost_usd": 1.75,
+        "last": FIVE | {"utilization": 0.8},
+    }  # fmt: skip
+    assert claude_wait.window_line(row) == (
+        f"`five_hour`, resets {claude_wait.when(T0)}: 3 calls, $1.75 so far; "
+        "last answer `allowed` (utilization 0.8)"
+    )
+
+
+def test_state_md_lists_the_windows_still_open(tmp_path, monkeypatch):
+    root = tmp_path / "state" / "trusted"
+    log = claude_wait.use_path(root)
+    log.parent.mkdir(parents=True)
+    log.write_text(use_line(T0, 1.0, FIVE) + "\n" + use_line(T0, 1.0, FIVE | {"resetsAt": T0 + 50}))
+    monkeypatch.setattr(statefile.time, "time", lambda: T0 + 100)
+    assert statefile._open_windows(root) == [
+        f"`five_hour`, resets {claude_wait.when(T0 + 900)}: 1 calls, $1.00 so far; "
+        "last answer `allowed`"
+    ]
+    state = {
+        "kit": "k", "blocks": [], "holds": [], "last_hidden_suite": None, "profiles": {},
+        "instructions_without_report": [], "tickets": [],
+    }  # fmt: skip
+    assert "## Claude's usage windows\n- none open" in statefile.markdown(state, [], "now")
+    shown = statefile.markdown(state | {"claude_windows": ["`five_hour`, x"]}, [], "now")
+    assert "## Claude's usage windows\n- `five_hour`, x\n" in shown

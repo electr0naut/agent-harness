@@ -207,4 +207,5 @@ def test_the_reviewed_table_matches_the_order():
         "FXL-49": ["acc-session-end.test.js", "acc-sequence.test.js"],
         "FXL-50": ["acc-rejects.test.js"],
         "FXL-51": ["acc-sessions-step4-page.test.js", "acc-sessions-page.test.js"],
+        "FXL-52": ["acc-resend-early.test.js"],
     }}  # fmt: skip

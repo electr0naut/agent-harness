@@ -1457,7 +1457,8 @@ def qwen_find(prompt: str) -> str:
     return p.stdout
 
 
-def make_claude(cfg: dict) -> Claude:
+def make_claude(cfg: dict, use_log: Path | None = None) -> Claude:
+    """`use_log`: where each successful call's cost and window are noted; None notes nothing."""
     cl = cfg.get("claude", {})
 
     def call(prompt, schema, cwd, tools, budget=None):
@@ -1505,7 +1506,10 @@ def make_claude(cfg: dict) -> Claude:
             raise claude_wait.ClaudeFault(f"claude -p could not be started: {exc}") from exc
         else:
             data = claude_wait.interpret(p.returncode, p.stdout, p.stderr)
-        return data["structured_output"], float(data.get("total_cost_usd", 0.0))
+        cost = float(data.get("total_cost_usd", 0.0))
+        if use_log is not None:
+            claude_wait.note_use(use_log, time.time(), cost, p.stdout)
+        return data["structured_output"], cost
 
     return call
 
@@ -1652,7 +1656,7 @@ def _pass(argv: list[str] | None) -> tuple[int, str]:
             cfg,
             hermes_kanban,
             qwen_find,
-            make_claude(cfg),
+            make_claude(cfg, claude_wait.use_path()),
             Path(args.repo),
             code_root=CODE_ROOT,
             send=alert.configured_send(cfg),

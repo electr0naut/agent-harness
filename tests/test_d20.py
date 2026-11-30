@@ -788,7 +788,7 @@ def test_a_runner_pass_finishes_and_reports_even_when_gate_work_fails(
     monkeypatch.setattr(
         reviewer, "report_pass", lambda ctx: seen.append(("report", list(ctx.events)))
     )
-    monkeypatch.setattr(reviewer, "make_claude", lambda c: None)
+    monkeypatch.setattr(reviewer, "make_claude", lambda c, use_log: None)
 
     def gate_work(runner):
         seen.append("gate")

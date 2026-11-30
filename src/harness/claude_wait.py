@@ -129,6 +129,77 @@ def interpret(returncode: int | None, stdout: str, stderr: str) -> dict:
     raise ClaudeFault(said)
 
 
+# ---------- what the calls used ----------
+# The CLI names, on each call, the window that call counted against and when it resets. It gives no
+# share used, so the log keeps the cost of every call: the cost a window had reached when it
+# refused is the only measure of its size.
+
+
+def use_path(root: Path | None = None) -> Path:
+    return (root or trusted.TRUSTED_ROOT).parent / "claude-use.jsonl"
+
+
+def windows(stdout: str) -> list[dict]:
+    """The last `rate_limit_info` of each window a call's output names; plain values only."""
+    last = {}
+    for e in _events(stdout):
+        info = e.get("rate_limit_info")
+        if e.get("type") == "rate_limit_event" and isinstance(info, dict):
+            last[str(info.get("rateLimitType"))] = {
+                k: v for k, v in info.items() if isinstance(v, str | int | float | bool)
+            }
+    return list(last.values())
+
+
+def note_use(log: Path, at: float, cost: float, stdout: str) -> None:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as fh:
+        fh.write(json.dumps({"at": at, "cost_usd": cost, "windows": windows(stdout)}) + "\n")
+
+
+def by_window(log: Path, t0: float, t1: float) -> list[dict]:
+    """One row per window (its type and reset time) named in the log, oldest reset first: the
+    calls and cost of the whole window, those between t0 and t1, and what its last call said."""
+    try:
+        lines = log.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    rows: dict[tuple, dict] = {}
+    for n, line in enumerate(lines, 1):
+        try:
+            call = json.loads(line)
+            at, cost, named = float(call["at"]), float(call["cost_usd"]), list(call["windows"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HarnessError(f"{log.name} line {n} cannot be read: {exc}") from exc
+        for info in named:
+            resets = info.get("resetsAt")
+            row = rows.setdefault(
+                (str(info.get("rateLimitType")), resets if isinstance(resets, int | float) else 0),
+                {"calls": 0, "cost_usd": 0.0, "span_calls": 0, "span_cost_usd": 0.0},
+            )
+            row["calls"] += 1
+            row["cost_usd"] += cost
+            if t0 <= at <= t1:
+                row["span_calls"] += 1
+                row["span_cost_usd"] += cost
+            row["last"] = info
+    return [
+        {"type": kind, "resets_at": resets or None, **row}
+        for (kind, resets), row in sorted(rows.items(), key=lambda x: (x[0][1], x[0][0]))
+    ]
+
+
+def window_line(row: dict) -> str:
+    """One window in words; nothing of the ticket's span."""
+    known = {"rateLimitType", "resetsAt", "status"}
+    more = ", ".join(f"{k} {v}" for k, v in sorted(row["last"].items()) if k not in known)
+    resets = when(row["resets_at"]) if row["resets_at"] else "at a time not named"
+    return (
+        f"`{row['type']}`, resets {resets}: {row['calls']} calls, ${row['cost_usd']:.2f} so far; "
+        f"last answer `{row['last'].get('status')}`" + (f" ({more})" if more else "")
+    )
+
+
 # ---------- the waits ----------
 
 

@@ -186,9 +186,20 @@ def build(ctx: pipeline.Context, cards: dict, profiles: dict, instructions) -> d
         "blocks": blocks,
         "holds": holds,
         "last_hidden_suite": last,
+        "claude_windows": _open_windows(ctx.root),
         "profiles": profiles,
         "instructions_without_report": instructions,
     }
+
+
+def _open_windows(root: Path | None) -> list[str]:
+    """Claude's usage windows that have not reset yet, as of this writing of the page."""
+    now = time.time()
+    try:
+        rows = claude_wait.by_window(claude_wait.use_path(root), now, now)
+    except (HarnessError, OSError) as exc:
+        return [f"not available: {exc}"]
+    return [claude_wait.window_line(r) for r in rows if r["resets_at"] and r["resets_at"] > now]
 
 
 def markdown(state: dict, events: list[str], now: str) -> str:
@@ -218,6 +229,8 @@ def markdown(state: dict, events: list[str], now: str) -> str:
     ] or ["- none"]
     out += ["", "## Holds", *([f"- {h}" for h in state["holds"]] or ["- none"])]
     out += ["", "## Last hidden-suite result", f"{state['last_hidden_suite'] or 'none yet'}"]
+    open_windows = state.get("claude_windows") or ["none open (as far as the review calls say)"]
+    out += ["", "## Claude's usage windows", *[f"- {w}" for w in open_windows]]
     out += ["", "## Profiles", "| profile | default | fallbacks |", "|---|---|---|"]
     out += [
         f"| {n} | {p.get('default', p.get('error'))} | {', '.join(p.get('fallbacks', []))} |"

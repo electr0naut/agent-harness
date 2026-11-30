@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import HarnessError, acceptance, fallback, publish, records, trusted
+from . import HarnessError, acceptance, claude_wait, fallback, publish, records, trusted
 from .gates import GIT_SAFE
 
 _USAGE = (
@@ -84,6 +84,24 @@ def _models(ctx, t0: float, t1: float) -> str:
     return "\n".join(
         f"| {r[0]} | {r[1]} | {r[2]} | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {float(r[7] or 0):.4f} |"
         for r in rows
+    )
+
+
+def _claude_windows(ctx, t0: float, t1: float) -> str:
+    try:
+        rows = claude_wait.by_window(claude_wait.use_path(ctx.root), t0, t1)
+    except (HarnessError, OSError) as exc:
+        return f"Claude's usage windows: not available ({_clean(exc, 120)})."
+    lines = [
+        f"- {_clean(claude_wait.window_line(r), 300)}; of that, this ticket: {r['span_calls']} "
+        f"calls, ${r['span_cost_usd']:.2f}"
+        for r in rows
+        if r["span_calls"]
+    ]
+    return (
+        "\n".join(["Claude's usage windows these calls counted against:", *lines])
+        if lines
+        else ("Claude's usage windows: none named by a call of this ticket.")
     )
 
 
@@ -219,6 +237,7 @@ Patch: {source}
 {_models(ctx, start, end)}
 
 Claude on the review(s): **${claude:.4f}**.
+{_claude_windows(ctx, start, end)}
 
 ## Times
 {_times(start, end, gates + review_records, approvals)}
