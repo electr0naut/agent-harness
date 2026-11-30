@@ -1,8 +1,24 @@
-"""D29: a report too large for one command-line argument is cut before it goes on the card."""
+"""D29: a report too large for one command-line argument is cut before it goes on the card, and a
+card the board refuses to complete is blocked with the reason."""
 
 import json
 
+from test_reviewer import gate_runner, run_gatekeeper_once, runner, world  # noqa: F401
+
 from harness.reviewer import CARD_METADATA_BYTES, card_metadata
+
+
+def refuse_complete(k):
+    """Make the fake board refuse `complete`, as the real one did on an oversized argument."""
+    plain = type(k).__call__
+
+    def call(args):
+        if args[0] == "complete":
+            k.calls.append(args)
+            raise OSError(7, "Argument list too long: 'docker'")
+        return plain(k, args)
+
+    return call
 
 
 def survivor(n, tests):
@@ -39,3 +55,22 @@ def test_any_other_oversized_field_is_left_out_by_name_and_the_rest_stays():
     assert len(text.encode()) <= CARD_METADATA_BYTES
     assert card["decision"] == {"blocking": False} and card["cost_usd"] == 1.5
     assert "findings" not in card and card["left_out_of_card_bytes"]["findings"] > 200_000
+
+
+def test_the_gatekeeper_blocks_the_card_when_the_board_refuses_the_complete(world):  # noqa: F811
+    r, k = gate_runner(world, 0)
+    r.kanban = refuse_complete(k)
+    assert run_gatekeeper_once(r) == "blocked t_g"
+    block = [c for c in k.calls if c[0] == "block"][-1]
+    assert (
+        "needs_input" in block and "gates passed, but the card could not be completed" in block[-1]
+    )
+    assert "Argument list too long" in block[-1]
+
+
+def test_the_reviewer_blocks_the_card_when_the_board_refuses_the_complete(world):  # noqa: F811
+    r, k, _ = runner(world, [])
+    r.kanban = refuse_complete(k)
+    assert r.run_once() == "blocked t_9"
+    block = [c for c in k.calls if c[0] == "block"][-1]
+    assert "needs_input" in block and "could not be completed" in block[-1]

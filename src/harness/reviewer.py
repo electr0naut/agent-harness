@@ -594,6 +594,21 @@ def card_metadata(report: dict, limit: int = CARD_METADATA_BYTES) -> str:
     return json.dumps({**kept, "left_out_of_card_bytes": left_out})
 
 
+def complete_card(kanban, cid: str, summary: str, report: dict) -> str:
+    """Complete the card, or block it with the reason when the board refuses the call. A pass
+    that only fails here leaves the card reading "running" with nobody at work on it."""
+    try:
+        kanban(["complete", cid, "--summary", summary, "--metadata", card_metadata(report)])
+    except (HarnessError, OSError, subprocess.SubprocessError) as exc:
+        kanban(
+            ["block", cid, "--kind", "needs_input",
+             f"{summary}, but the card could not be completed: {str(exc)[:300]}; "
+             "the result is in the run folder and the host record"]
+        )  # fmt: skip
+        return f"blocked {cid}"
+    return f"completed {cid}"
+
+
 def _attempts_path(kit: Path) -> Path:
     return kit / "work" / "reviewer-attempts.json"
 
@@ -1393,8 +1408,7 @@ class Runner:
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]
             )
             return f"blocked {cid}"
-        self.kanban(["complete", cid, "--summary", summary, "--metadata", card_metadata(report)])
-        return f"completed {cid}"
+        return complete_card(self.kanban, cid, summary, report)
 
 
 # ---------- real backends ----------

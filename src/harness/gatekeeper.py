@@ -21,7 +21,7 @@ from .reviewer import (
     RunFileError,
     Runner,
     attempts,
-    card_metadata,
+    complete_card,
     keep_record,
     pick_card,
     read_criteria,
@@ -155,11 +155,7 @@ def run_gatekeeper_once(runner: Runner) -> str:
                          f"({', '.join(touched)}); a person must decide"]
                     )  # fmt: skip
                     return f"blocked {cid}"
-                runner.kanban(
-                    ["complete", cid, "--summary", f"{key}: gates passed",
-                     "--metadata", card_metadata(report)]
-                )  # fmt: skip
-                return f"completed {cid}"
+                return complete_card(runner.kanban, cid, f"{key}: gates passed", report)
             if fixloop.request_fix(
                 runner, key, cid, "gates", fixloop.gate_feedback(report), repo, base=base
             ):
