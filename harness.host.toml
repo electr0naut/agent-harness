@@ -11,6 +11,8 @@ ledger = "/srv/lab/agent-harness/work/ledger.jsonl"
 
 [claude]
 bin = "/home/ubay/.local/bin/claude"
+# One Claude call of the review stops at this cost (the spec pass has its own, below).
+max_usd_per_call = 1.5
 permission_mode = "acceptEdits"
 stage_timeout_s = 1800
 allowed_tools = [
@@ -69,6 +71,10 @@ low_risk_labels = ["docs", "chore"]
 # The finder gets the diff in chunks of at most max_diff_chars (never cut silently); diff_exclude
 # globs (generated or vendored files) are left out and listed. A hunk that cannot fit blocks.
 max_diff_chars = 60000
+# FXL-47's review stopped twice at a cap (error_max_budget_usd) with the defaults 2.0 and 3.0: the
+# design and the diffs have grown. The spec pass reads the whole ticket, design and diff in one call.
+spec_budget_usd = 4.0
+max_usd_per_card = 7.0
 diff_exclude = []
 confidence_block = 80
 min_confidence = 50
