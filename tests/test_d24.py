@@ -202,4 +202,5 @@ def test_the_reviewed_table_matches_the_order():
         "FXL-43": ["acc-facts.test.js", "acc-sessions.test.js", "acc-filters.test.js"],
         "FXL-44": ["acc-core-facts.test.js"], "FXL-45": ["acc-reader-page.test.js"],
         "FXL-46": ["acc-readers.test.js"],
+        "FXL-47": ["acc-delimited.test.js", "acc-readers.test.js"],
     }}  # fmt: skip

@@ -281,6 +281,7 @@ FXL-43 = ["acc-facts.test.js", "acc-sessions.test.js", "acc-filters.test.js"]
 FXL-44 = ["acc-core-facts.test.js"]
 FXL-45 = ["acc-reader-page.test.js"]
 FXL-46 = ["acc-readers.test.js"]
+FXL-47 = ["acc-delimited.test.js", "acc-readers.test.js"]
 
 # D20: the runner finishes tickets itself. The loader puts an unassigned `accept <KEY>` card after
 # each ticket's scribe; whatever follows waits on it, and only the runner completes it, after the
