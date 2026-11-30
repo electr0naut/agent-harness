@@ -567,6 +567,33 @@ def keep_record(runner, key: str, kind: str, data: dict) -> None:
         print(f"could not keep the {kind} record of {key}: {exc}", file=sys.stderr)
 
 
+CARD_METADATA_BYTES = 60_000  # Linux refuses one argument over 131,072 bytes
+
+
+def card_metadata(report: dict, limit: int = CARD_METADATA_BYTES) -> str:
+    """The report as the card's metadata, cut to fit one command-line argument. The whole report
+    stays in the run folder and the host record; the card names what was left out."""
+    text = json.dumps(report)
+    if len(text.encode()) <= limit:
+        return text
+    left_out: dict[str, int] = {}
+    mutation = report.get("mutation")
+    if isinstance(mutation, dict) and isinstance(mutation.get("survivors"), list):
+        # the tests that cover each survivor are most of a large gate report
+        slim = [{k: v for k, v in s.items() if k != "tests"} for s in mutation["survivors"]]
+        left_out["mutation.survivors[].tests"] = len(
+            json.dumps([s.get("tests") for s in mutation["survivors"]]).encode()
+        )
+        report = {**report, "mutation": {**mutation, "survivors": slim}}
+    sizes = {k: len(json.dumps(v).encode()) for k, v in report.items()}
+    for k in sorted(sizes, key=lambda k: sizes[k], reverse=True):
+        if sum(sizes[j] for j in sizes if j not in left_out) <= limit - 2_000:
+            break
+        left_out[k] = sizes[k]
+    kept = {k: v for k, v in report.items() if k not in left_out}
+    return json.dumps({**kept, "left_out_of_card_bytes": left_out})
+
+
 def _attempts_path(kit: Path) -> Path:
     return kit / "work" / "reviewer-attempts.json"
 
@@ -1366,7 +1393,7 @@ class Runner:
                 ["block", cid, "--kind", "needs_input", f"{summary}; could not advance main: {exc}"]
             )
             return f"blocked {cid}"
-        self.kanban(["complete", cid, "--summary", summary, "--metadata", json.dumps(report)])
+        self.kanban(["complete", cid, "--summary", summary, "--metadata", card_metadata(report)])
         return f"completed {cid}"
 
 
