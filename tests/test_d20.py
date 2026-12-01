@@ -630,6 +630,55 @@ def test_the_dependency_folder_is_mounted_read_only(tmp_path):
     assert docker.seen["mounts"][1] == f"{deps.parent}:{deps.parent}:ro"
 
 
+def test_an_installed_python_environment_is_mounted_read_only_at_its_own_path(tmp_path):
+    w, hidden = score_world(tmp_path)
+    env = tmp_path / "deps" / "recon-desk"
+    env.mkdir(parents=True)
+    docker = FakeDocker(isolated.scratch_root(w.root))
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_mounts": [str(env)]}
+    isolated.score(cfg, w.repo, hidden, w.root, docker)
+    tree = docker.seen["tree"]
+    assert docker.seen["mounts"] == [f"{tree}:/w", f"{env}:{env}:ro"]
+    assert not (tree / "node_modules").exists()  # nothing is linked into the checkout
+
+
+def test_a_file_of_the_environment_is_mounted_read_only_at_the_path_named(tmp_path):
+    w, hidden = score_world(tmp_path)
+    users = tmp_path / "deps" / "recon-desk" / "passwd"
+    users.parent.mkdir(parents=True)
+    users.write_text("harness:x:1000:1000::/tmp:/bin/sh\n")
+    docker = FakeDocker(isolated.scratch_root(w.root))
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_mounts": [f"{users}:/etc/passwd"]}
+    isolated.score(cfg, w.repo, hidden, w.root, docker)
+    assert docker.seen["mounts"][1] == f"{users}:/etc/passwd:ro"
+
+
+def test_a_folder_given_a_path_to_mount_it_at_stops_the_run(tmp_path):
+    w, hidden = score_world(tmp_path)
+    docker = FakeDocker(isolated.scratch_root(w.root))
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_mounts": [f"{tmp_path}:/etc"]}
+    with pytest.raises(HarnessError, match="isolated_mounts"):
+        isolated.score(cfg, w.repo, hidden, w.root, docker)
+    assert not any(c[1] == "run" for c in docker.calls)
+
+
+@pytest.mark.parametrize(
+    "bad", ["relative/path", "/no/such/folder/anywhere", 7, "/no/file:/etc/passwd"]
+)
+def test_an_extra_mount_that_is_not_an_existing_folder_stops_the_run(tmp_path, bad):
+    w, hidden = score_world(tmp_path)
+    docker = FakeDocker(isolated.scratch_root(w.root))
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_mounts": [bad]}
+    with pytest.raises(HarnessError, match="isolated_mounts"):
+        isolated.score(cfg, w.repo, hidden, w.root, docker)
+    assert not any(c[1] == "run" for c in docker.calls)
+    assert list(isolated.scratch_root(w.root).iterdir()) == []
+
+
 def test_a_scratch_folder_the_worker_container_mounts_is_refused(tmp_path):
     w, hidden = score_world(tmp_path)
     docker = FakeDocker(isolated.scratch_root(w.root))

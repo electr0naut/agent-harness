@@ -202,6 +202,9 @@ overlay = "eval/fixture-js/harness.js.toml"
 [repos.fix-lens]
 overlay = "eval/fix-lens/harness.fixlens.toml"
 
+[repos.recon-desk]
+overlay = "eval/recon-desk/harness.recondesk.toml"
+
 # D26: one-shot jobs and the proof runner. Both stay off until the folders exist, which the
 # owner's setup makes (D26-setup.md). Signed decisions have their own switch, a host-only file that
 # no deploy touches (src/harness/signing.py).
@@ -246,9 +249,27 @@ reading_copies = [
     "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/fix-lens/technical-design.md",
 ]
 
+[copies.recon-desk]
+design = "docs/agent-harness/recon-desk/technical-design.md"
+design_to = "specs/recon-desk/technical-design.md"
+hidden = "docs/agent-harness/recon-desk/acceptance"
+hidden_to = "acceptance/recon-desk"
+hidden_glob = "test_acc_*.py"
+history = "acceptance-history/recon-desk.json"
+reading_container = "hermes"
+reading_copies = [
+    "/srv/lab/agent-harness/work/specs/recon-desk/technical-design.md",
+    "/opt/data/.local/state/agent-harness/specs/recon-desk/technical-design.md",
+    "/opt/data/.hermes/profiles/implementer/home/.local/state/agent-harness/specs/recon-desk/technical-design.md",
+    "/opt/data/.hermes/profiles/planner/home/.local/state/agent-harness/specs/recon-desk/technical-design.md",
+]
+
 # D25: where a repository's ticket files are on the [decisions] branch, for `load_tickets`.
 [tickets.fix-lens]
 dir = "docs/agent-harness/fix-lens/tickets"
+
+[tickets.recon-desk]
+dir = "docs/agent-harness/recon-desk/tickets"
 
 # D24: ticket -> the hidden test files that must pass in full once it has landed, from
 # fix-lens/acceptance/README.md. If one does not, the gate stays shut as for a regression, until a
@@ -297,6 +318,17 @@ FXL-52 = ["acc-resend-early.test.js"]
 # D20: the runner finishes tickets itself. The loader puts an unassigned `accept <KEY>` card after
 # each ticket's scribe; whatever follows waits on it, and only the runner completes it, after the
 # hidden suite has run (src/harness/pipeline.py).
+# Recon Desk, from recon-desk/acceptance/README.md. A decision about this repository names it:
+# `"repo": "recon-desk"`; one that names none is about [decisions] work_repo.
+[expected_hidden.recon-desk]
+RCD-1 = ["test_acc_kit.py", "test_acc_health.py"]
+RCD-2 = ["test_acc_accounts.py"]
+RCD-5 = ["test_acc_load.py"]
+RCD-6 = ["test_acc_file.py", "test_acc_read.py"]
+RCD-8 = ["test_acc_days.py", "test_acc_worker.py"]
+RCD-9 = ["test_acc_breaks.py"]
+RCD-10 = ["test_acc_openapi.py"]
+
 [pipeline]
 enabled = true
 
@@ -307,6 +339,13 @@ enabled = true
 remote = "https://github.com/electr0naut/product-design.git"
 branch = "claude/amazing-gauss-xk4abw"
 folder = "docs/agent-harness/fix-lens/runs"
+pr = 47
+pr_repo = "electr0naut/product-design"
+
+[evidence.recon-desk]
+remote = "https://github.com/electr0naut/product-design.git"
+branch = "claude/amazing-gauss-xk4abw"
+folder = "docs/agent-harness/recon-desk/runs"
 pr = 47
 pr_repo = "electr0naut/product-design"
 

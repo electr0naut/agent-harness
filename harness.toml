@@ -159,3 +159,6 @@ overlay = "eval/fixture-js/harness.js.toml"
 
 [repos.fix-lens]
 overlay = "eval/fix-lens/harness.fixlens.toml"
+
+[repos.recon-desk]
+overlay = "eval/recon-desk/harness.recondesk.toml"

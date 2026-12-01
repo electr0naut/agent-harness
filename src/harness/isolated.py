@@ -150,6 +150,21 @@ def score(
                 shutil.rmtree(link)
             link.symlink_to(deps)
             mounted += ["-v", f"{deps.parent}:{deps.parent}:ro"]
+        for extra in cfg.get("score", {}).get("isolated_mounts", []):
+            # a Python repository's installed environment: read-only, at the same path. As
+            # "source:target", one file of it somewhere else: PostgreSQL will not start for a
+            # user id with no name, so the environment's user list goes over /etc/passwd
+            source, _, target = extra.partition(":") if isinstance(extra, str) else ("", "", "")
+            if target:
+                ok = source.startswith("/") and target.startswith("/") and Path(source).is_file()
+            else:
+                ok = source.startswith("/") and Path(source).is_dir()
+            if not ok:
+                raise HarnessError(
+                    f"[score] isolated_mounts: {extra!r} is neither an existing folder"
+                    " nor an existing file with the path to mount it at"
+                )
+            mounted += ["-v", f"{source}:{target or source}:ro"]
         report = f"harness-{uuid.uuid4().hex}.xml"  # a name the commit under test cannot know
         words = [w.format(xml=f"/w/{report}") for w in template]
         image = cfg.get("score", {}).get("isolated_image") or default_image(docker)

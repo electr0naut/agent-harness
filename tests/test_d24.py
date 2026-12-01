@@ -180,7 +180,7 @@ def test_an_expecting_ticket_cannot_pass_without_a_hidden_suite(w, monkeypatch):
 
 def test_the_reviewed_table_matches_the_order():
     cfg = tomllib.loads((TOP / "harness.host.toml").read_text())
-    assert cfg["expected_hidden"] == {REPO: {
+    assert cfg["expected_hidden"][REPO] == {
         "FXL-14": ["acc-presentation.test.js"], "FXL-15": ["acc-order-story.test.js"],
         "FXL-16": ["acc-trades.test.js"], "FXL-17": [MINE],
         "FXL-19": [
@@ -208,4 +208,4 @@ def test_the_reviewed_table_matches_the_order():
         "FXL-50": ["acc-rejects.test.js"],
         "FXL-51": ["acc-sessions-step4-page.test.js", "acc-sessions-page.test.js"],
         "FXL-52": ["acc-resend-early.test.js"],
-    }}  # fmt: skip
+    }  # fmt: skip

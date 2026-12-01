@@ -1,0 +1,38 @@
+# Recon Desk: a Python service (FastAPI, psycopg, PostgreSQL from the pixeltable-pgserver package).
+# Its libraries are an installed environment made with the container's own Python, outside work/:
+# work/ stays worker-writable, and the environment is root-owned so that no worker can change it.
+# Nothing is linked into a worktree: the commands name the environment's Python, and the project's
+# pyproject.toml gives pytest `pythonpath = ["src"]`.
+[commands]
+lint = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m ruff check ."
+typecheck = ""
+test_full = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m pytest -q -p no:cacheprovider"
+test_affected = ""
+test_one = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m pytest -q -p no:cacheprovider {id}"
+collect = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m pytest --collect-only -q -p no:cacheprovider"
+collect_regex = '^\S+::\S+'
+test_globs = ["tests/*"]
+
+[review]
+spec_pass = true
+spec_docs = ["~/.local/state/agent-harness/specs/recon-desk/technical-design.md"]
+prove_cmd = "docker exec --user hermes --workdir {cwd} hermes /srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m pytest -q -p no:cacheprovider {{id}} --junitxml={xml}"
+proof_failure_types = ["AssertionError"]
+
+[score]
+# The hidden suite, in its own no-network container. The environment is mounted read-only at its
+# own path (`isolated_mounts`); its Python is a link to the image's Python. The image has no name
+# for the user id the run uses and PostgreSQL will not start without one, so the environment's
+# two-line user list is mounted over /etc/passwd.
+isolated_cmd = ["/srv/lab/agent-harness/deps/recon-desk/venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--junitxml={xml}"]
+isolated_mounts = [
+  "/srv/lab/agent-harness/deps/recon-desk",
+  "/srv/lab/agent-harness/deps/recon-desk/passwd:/etc/passwd",
+]
+hidden_glob = "test_acc_*.py"
+tests_dir = "tests"
+cmd = "docker exec --user hermes --workdir {cwd} hermes /srv/lab/agent-harness/deps/recon-desk/venv/bin/python -m pytest -q -p no:cacheprovider --junitxml={xml}"
+
+[mutation]
+engine = "mutmut"
+cmd = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/mutmut"

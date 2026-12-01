@@ -19,7 +19,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import (
@@ -32,6 +32,7 @@ from . import (
     loader,
     pipeline,
     queue,
+    repos,
     rerun,
     signing,
     specs,
@@ -44,6 +45,7 @@ Kanban = Callable[[list[str]], str]
 Poster = Callable[[str], None]
 
 ID_RE = re.compile(r"D-(\d{8})-([1-9]\d{0,3})")
+REPO_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
 CARD_RE = re.compile(r"t_[0-9a-f]{4,32}")
 MAX_BYTES = 64_000
 REF = "refs/heads/decisions"
@@ -176,7 +178,8 @@ def parse(text: str, decision_id: str) -> dict:
     missing = [f for f in need if not d.get(f)]
     if missing:
         raise HarnessError(f"missing field(s): {', '.join(missing)}")
-    extra = sorted(set(d) - set(need))
+    # optional: the repository the decision is about, when it is not [decisions] work_repo
+    extra = sorted(set(d) - set(need) - {"repo"})
     if extra:
         raise HarnessError(f"unexpected field(s) for {action}: {', '.join(extra)[:80]}")
     for f in need:
@@ -185,6 +188,8 @@ def parse(text: str, decision_id: str) -> dict:
     if d["id"] != decision_id:
         raise HarnessError(f"id {d['id'][:40]!r} does not match the file name")
     keys.check_key(d["key"])
+    if "repo" in d and not (isinstance(d["repo"], str) and REPO_RE.fullmatch(d["repo"])):
+        raise HarnessError("repo must be the name of a configured repository")
     if "card" in d and not CARD_RE.fullmatch(d["card"]):
         raise HarnessError("card is not a card id")
     if "head" in d and not re.fullmatch(r"[0-9a-f]{40}", d["head"]):
@@ -221,6 +226,7 @@ class Applier:
         docker: rerun.Docker | None = None,
     ):
         self.kanban, self.kit, self.s, self.root = kanban, kit, s, root
+        self.default = s  # `s` is replaced for the length of a decision that names a repository
         self.clear_attempt = clear_attempt
         self.cfg, self.reading_writer = cfg or {}, reading_writer
         self.docker = docker or isolated.docker_run
@@ -229,14 +235,31 @@ class Applier:
     def _base(self) -> str:
         return trusted.trusted_main(trusted.trusted_repo(Path(self.s.work_repo), self.root))
 
+    def _for(self, d: dict) -> Settings:
+        """The settings with the decision's repository. A name that is not in [repos] is refused:
+        a decision can never point the runner at a folder the reviewed config does not list."""
+        name = d.get("repo")
+        if name is None or name == self.default.work_repo:
+            return self.default
+        if name not in repos.registry(self.cfg):
+            raise HarnessError(f"repo {name!r} is not in [repos] of the reviewed config")
+        return replace(self.default, work_repo=name)
+
     def apply(self, d: dict) -> str:
-        return getattr(self, "_" + d["action"])(d)
+        self.s = self._for(d)
+        try:
+            return getattr(self, "_" + d["action"])(d)
+        finally:
+            self.s = self.default
 
     def deferred(self, d: dict) -> str | None:
         """Why `d` cannot be applied yet (it stays unrecorded and is tried on a later pass)."""
         if d["action"] != "refresh_copies":
             return None
-        name = self.s.work_repo
+        try:
+            name = self._for(d).work_repo
+        except HarnessError:
+            return None  # `apply` refuses it, with the reason
         busy = [
             c["title"]
             for c in _cards(self.kanban)

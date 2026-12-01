@@ -67,6 +67,25 @@ def test_trusted_dependency_folders_do_not_live_under_the_worker_writable_work_f
         assert "/work/" not in p and p.startswith("/srv/lab/agent-harness/deps/"), p
 
 
+def test_recon_desk_runs_from_an_environment_no_worker_can_write():
+    cfg = tomllib.loads((KIT / "eval/recon-desk/harness.recondesk.toml").read_text())
+    env = "/srv/lab/agent-harness/deps/recon-desk"
+    assert cfg["score"]["isolated_mounts"] == [env, f"{env}/passwd:/etc/passwd"]
+    assert "deps_dir" not in cfg["commands"]  # nothing is linked into a worktree
+    words = [
+        *(cfg["commands"][k].split()[0] for k in ("lint", "test_full", "test_one", "collect")),
+        cfg["score"]["isolated_cmd"][0],
+        cfg["mutation"]["cmd"],
+    ]
+    for word in words:
+        assert word.startswith(env + "/venv/bin/") and "/work/" not in word, word
+    host = tomllib.loads((KIT / "harness.host.toml").read_text())
+    for table in ("repos", "copies", "tickets", "evidence", "expected_hidden"):
+        assert "recon-desk" in host[table], table
+    assert host["copies"]["recon-desk"]["hidden_glob"] == cfg["score"]["hidden_glob"]
+    assert host["decisions"]["work_repo"] == "fix-lens"  # a decision that names no repo
+
+
 def test_fix_lens_review_card_budget_leaves_room_for_the_proofs():
     cfg = tomllib.loads((KIT / "eval/fix-lens/harness.fixlens.toml").read_text())
     assert cfg["review"]["max_usd_per_card"] == 5.0

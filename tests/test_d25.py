@@ -175,6 +175,74 @@ def test_without_a_configured_folder_nothing_is_loaded(p):
     assert "no [tickets.fix-lens] dir" in p.run()[0] and p.board.cards == {}
 
 
+# --- a decision about another repository ---
+
+OTHER = "recon-desk"
+
+
+def other_repo(p):
+    """A second work repository, listed in [repos], with its own ticket folder."""
+    repo = p.w.kit / "work" / OTHER
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "a.txt").write_text("base\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    p.cfg = p.cfg | {
+        "repos": {OTHER: {"overlay": "eval/no-overlay.toml"}},
+        "tickets": {REPO: {"dir": TICKETS}, OTHER: {"dir": "docs/other-tickets"}},
+    }
+    return repo
+
+
+def test_a_decision_that_names_a_repository_loads_that_repositorys_tickets(p):
+    repo = other_repo(p)
+    commit = p.commit({"docs/other-tickets/RCD-1.md": ticket("RCD-1")})
+    p.decide("load_tickets", key="RCD-1", tickets=["RCD-1"], commit=commit, repo=OTHER)
+    (line,) = p.run()
+    assert line.startswith("applied D-20261127-1: loaded 1 ticket(s)"), line
+    assert [(e["key"], Path(e["repo"]).name) for e in pipeline.read_registry(p.w.root)] == [
+        ("RCD-1", OTHER)
+    ]
+    assert (p.w.kit / "work" / "runs" / "RCD-1" / "repo.txt").read_text().strip() == str(repo)
+
+
+def test_the_next_decision_without_a_repository_is_about_the_default_one_again(p):
+    other_repo(p)
+    first = p.commit({"docs/other-tickets/RCD-1.md": ticket("RCD-1")})
+    p.decide("load_tickets", key="RCD-1", tickets=["RCD-1"], commit=first, repo=OTHER)
+    second = p.tickets(FXL_14=ticket("FXL-14"))
+    p.decide("load_tickets", tickets=["FXL-14"], commit=second)
+    lines = p.run()
+    assert all(line.startswith("applied") for line in lines), lines
+    assert [(e["key"], Path(e["repo"]).name) for e in pipeline.read_registry(p.w.root)] == [
+        ("RCD-1", OTHER), ("FXL-14", REPO),
+    ]  # fmt: skip
+
+
+def test_a_ticket_folder_is_never_shared_between_repositories(p):
+    other_repo(p)
+    commit = p.tickets(FXL_14=ticket("FXL-14"))  # in the default repository's folder
+    p.decide("load_tickets", tickets=["FXL-14"], commit=commit, repo=OTHER)
+    assert "rejected" in p.run()[0] and p.board.cards == {}
+
+
+@pytest.mark.parametrize("name", ["nowhere", "../fix-lens", "Fix-Lens", "", 3, ["recon-desk"]])
+def test_a_repository_that_is_not_in_the_reviewed_config_is_refused(p, name):
+    other_repo(p)
+    commit = p.commit({"docs/other-tickets/RCD-1.md": ticket("RCD-1")})
+    p.decide("load_tickets", key="RCD-1", tickets=["RCD-1"], commit=commit, repo=name)
+    (line,) = p.run()
+    assert "rejected" in line and "repo" in line, line
+    assert p.board.cards == {} and pipeline.read_registry(p.w.root) == []
+
+
+def test_naming_the_default_repository_changes_nothing(p):
+    commit = p.tickets(FXL_14=ticket("FXL-14"))
+    p.decide("load_tickets", tickets=["FXL-14"], commit=commit, repo=REPO)
+    assert p.run()[0].startswith("applied")
+
+
 def test_a_load_that_fails_part_way_says_what_was_made(p):
     real = p.board
 
