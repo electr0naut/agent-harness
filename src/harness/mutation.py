@@ -75,11 +75,15 @@ def function_name(mutant: str) -> str:
     return tail.split("ǁ")[-1] if "ǁ" in tail else tail.removeprefix("x_")
 
 
-def module_file(mutant: str, root: Path) -> Path | None:
+def module_file(mutant: str, root: Path, changed: tuple[str, ...] = ()) -> Path | None:
+    """The file a mutant is in; under a `src/` layout its name leaves the first folders out."""
     parts = mutant.split("__mutmut_")[0].split(".")[:-1]
     for rel in (Path(*parts).with_suffix(".py"), Path(*parts) / "__init__.py"):
         if (root / rel).is_file():
             return rel
+        for known in changed:
+            if Path(known).parts[-len(rel.parts) :] == rel.parts:
+                return Path(known)
     return None
 
 
@@ -122,15 +126,20 @@ def run_python(
     )
     if not src:
         return {"ran": False, "skipped": "no changed source lines to mutate"}
-    dirs = sorted({str(Path(p).parent) if str(Path(p).parent) != "." else "." for p in src})
+    parents = {Path(p).parent for p in src}
+    # mutmut walks a source folder to the bottom and stops on a file it meets twice, so a folder
+    # under another one named here must not be named itself
+    dirs = sorted(str(d) for d in parents if not any(a in parents for a in d.parents))
     keep = {str(Path(p)) for p in src}
+    outside = {".git", "mutants", "node_modules", "__pycache__"}
     others = sorted(
         str(q.relative_to(wt))
         for d in dirs
-        for q in (wt / d).glob("*.py")
+        for q in (wt / d).rglob("*.py")
         if str(q.relative_to(wt)) not in keep
+        and not any(n in outside or n.startswith(".venv") for n in q.relative_to(wt).parts)
     )
-    skip = {".git", "mutants", "node_modules", "__pycache__", "setup.cfg", *dirs}
+    skip = {*outside, "setup.cfg", *dirs}
     also = sorted(
         e.name for e in wt.iterdir() if e.name not in skip and not e.name.startswith(".venv")
     )  # tests may read README.md, pyproject.toml, fixtures: mutmut copies only what it is told to
@@ -161,7 +170,7 @@ def run_python(
         if time.monotonic() > deadline:
             incomplete = True
             break
-        rel = module_file(name, wt)
+        rel = module_file(name, wt, tuple(src))
         _, shown = run(f"{cmd} show {name}", wt, 60)
         pair = parse_show(shown)
         lines = []

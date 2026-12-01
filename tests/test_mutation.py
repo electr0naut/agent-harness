@@ -161,6 +161,20 @@ def test_only_the_changed_files_are_mutated(pkg):
     assert "pkg/__init__.py" in cfg.split("do_not_mutate")[1]
 
 
+def test_a_folder_under_another_changed_folder_is_named_once(pkg):
+    (pkg / "pkg" / "api").mkdir()
+    (pkg / "pkg" / "api" / "health.py").write_text("def ok():\n    return 1\n")
+    (pkg / "pkg" / "api" / "__init__.py").write_text("")
+    (pkg / "pkg" / "api" / "__pycache__").mkdir()
+    (pkg / "pkg" / "api" / "__pycache__" / "x.py").write_text("")
+    run(pkg, fake_for(pkg), changed=CHANGED | {"pkg/api/health.py": {1, 2}})
+    paths, rest = (pkg / "setup.cfg").read_text().split("do_not_mutate")
+    assert paths.split() == ["[mutmut]", "source_paths", "=", "pkg/"]  # mutmut walks down itself
+    spared = rest.split("pytest_add_cli_args")[0].split()
+    assert "pkg/api/__init__.py" in spared and "pkg/api/health.py" not in spared
+    assert not any("__pycache__" in name for name in spared)
+
+
 def test_tests_only_changes_have_nothing_to_mutate(pkg):
     rep = run(pkg, FakeMutmut(), changed={"tests/t.py": {1}})
     assert rep == {"ran": False, "skipped": "no changed source lines to mutate"}
@@ -600,3 +614,12 @@ def test_mutmut_gets_the_projects_top_level_files_so_tests_that_read_them_pass(p
     also = cfg.split("also_copy =")[1]
     assert "README.md" in also and "pyproject.toml" in also and "tests" in also
     assert "pkg" not in also.split()  # the source folder is mutated, not merely copied
+
+
+def test_a_mutant_under_a_src_layout_is_found_among_the_changed_files(tmp_path):
+    (tmp_path / "src" / "pkg" / "api").mkdir(parents=True)
+    (tmp_path / "src" / "pkg" / "api" / "health.py").write_text("def ok():\n    return 1\n")
+    changed = ("src/pkg/calc.py", "src/pkg/api/health.py")
+    found = mutation.module_file("pkg.api.health.x_ok__mutmut_1", tmp_path, changed)
+    assert found == Path("src/pkg/api/health.py")
+    assert mutation.module_file("pkg.api.other.x_ok__mutmut_1", tmp_path, changed) is None
