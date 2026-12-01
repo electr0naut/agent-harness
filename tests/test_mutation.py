@@ -623,3 +623,58 @@ def test_a_mutant_under_a_src_layout_is_found_among_the_changed_files(tmp_path):
     found = mutation.module_file("pkg.api.health.x_ok__mutmut_1", tmp_path, changed)
     assert found == Path("src/pkg/api/health.py")
     assert mutation.module_file("pkg.api.other.x_ok__mutmut_1", tmp_path, changed) is None
+
+
+class StatsFailThenPass(FakeMutmut):
+    """mutmut's first test run fails on one more test each time, `fails` times, then it works."""
+
+    def __init__(
+        self, fails, line="FAILED tests/test_src.py::test_reads_{n} - AssertionError", **kw
+    ):
+        super().__init__(**kw)
+        self.fails, self.line, self.runs = fails, line, 0
+
+    def __call__(self, command, cwd, timeout):
+        if command.endswith(" run"):
+            self.runs += 1
+            self.cfgs = [*getattr(self, "cfgs", []), (cwd / "setup.cfg").read_text()]
+            if self.runs <= self.fails:
+                self.calls.append(command)
+                tail = "1 failed, 51 passed in 2.1s\nfailed to collect stats. runner returned 1"
+                return 1, self.line.format(n=self.runs) + "\n" + tail
+        if "results" in command and self.runs <= self.fails:
+            return 0, "    pkg.calc.x_clamp__mutmut_1: not checked\n"
+        return super().__call__(command, cwd, timeout)
+
+
+def test_a_test_that_fails_on_mutmuts_rewritten_source_is_left_out_and_the_run_repeated(pkg):
+    base = fake_for(pkg)
+    fake = StatsFailThenPass(1, shows=base.shows, tests=base.tests)
+    rep = run(pkg, fake)
+    assert rep["source_text_tests_left_out"] == ["tests/test_src.py::test_reads_1"]
+    assert "--deselect=" not in fake.cfgs[0]
+    selection = fake.cfgs[1].split("pytest_add_cli_args_test_selection =")[1].split("also_copy")[0]
+    assert selection.split() == ["tests/", "--deselect=tests/test_src.py::test_reads_1"]
+    assert rep["killed"] == 1 and rep["survived"] == 2 and "error" not in rep
+    assert rep["summary"] == (
+        "killed 1, survived 2, timeout 1, no tests 1; 1 test(s) that read source text left out"
+    )
+
+
+def test_a_plain_run_has_a_summary_and_names_no_left_out_test(pkg):
+    rep = run(pkg, fake_for(pkg))
+    assert rep["summary"] == "killed 1, survived 2, timeout 1, no tests 1"
+    assert "source_text_tests_left_out" not in rep
+
+
+def test_leaving_tests_out_stops_at_the_limit_and_reports_the_error(pkg):
+    fake = StatsFailThenPass(99)
+    rep = run(pkg, fake)
+    assert "checked no mutant" in rep["error"] and "killed" not in rep
+    assert fake.runs == mutation.MAX_ASIDE + 1
+
+
+def test_a_failed_first_run_that_names_no_new_test_is_not_repeated(pkg):
+    fake = StatsFailThenPass(99, line="FAILED tests/test_src.py::test_same - AssertionError")
+    rep = run(pkg, fake)
+    assert "checked no mutant" in rep["error"] and fake.runs == 2

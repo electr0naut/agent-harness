@@ -46,6 +46,10 @@ def run_full(command: str, cwd: Path, timeout_s: int) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+FAILED = re.compile(r"^FAILED (\S+::\S+)", re.M)  # pytest's short summary, one line per test
+MAX_ASIDE = 8  # pytest stops at the first failure, so each such test costs one more run
+
+
 def parse_results(text: str) -> dict[str, str]:
     """{mutant name: status} from `mutmut results --all true`."""
     out = {}
@@ -143,25 +147,36 @@ def run_python(
     also = sorted(
         e.name for e in wt.iterdir() if e.name not in skip and not e.name.startswith(".venv")
     )  # tests may read README.md, pyproject.toml, fixtures: mutmut copies only what it is told to
-    (wt / "setup.cfg").write_text(
-        "[mutmut]\n"
-        "source_paths =\n" + "".join(f"  {d}/\n" for d in dirs) + "do_not_mutate =\n"
-        + "".join(f"  {o}\n" for o in others)
-        + "pytest_add_cli_args_test_selection =\n  tests/\n"
-        + "also_copy =\n" + "".join(f"  {a}\n" for a in also)
-    )  # fmt: skip
     started = time.monotonic()
-    code, out = run(f"{cmd} run", wt, cap)
-    incomplete = code == 124
-    _, listing = run(f"{cmd} results --all true", wt, 60)
-    status = parse_results(listing)
-    if not status:
-        return {"ran": True, "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}
-    unchecked = sum(1 for v in status.values() if v == "not checked")
-    if unchecked == len(status):  # mutmut's own baseline test run failed: nothing was tested
-        tail = " ".join(out.strip().splitlines()[-3:])[:300]
-        return {"ran": True, "engine": "mutmut", "blocking": False, "incomplete": incomplete,
-                "error": f"mutmut checked no mutant ({unchecked} not checked): {tail}"}  # fmt: skip
+    aside: list[str] = []
+    while True:
+        (wt / "setup.cfg").write_text(
+            "[mutmut]\n"
+            "source_paths =\n" + "".join(f"  {d}/\n" for d in dirs) + "do_not_mutate =\n"
+            + "".join(f"  {o}\n" for o in others)
+            + "pytest_add_cli_args_test_selection =\n  tests/\n"
+            + "".join(f"  --deselect={t}\n" for t in aside)
+            + "also_copy =\n" + "".join(f"  {a}\n" for a in also)
+        )  # fmt: skip
+        code, out = run(f"{cmd} run", wt, cap)
+        incomplete = code == 124
+        _, listing = run(f"{cmd} results --all true", wt, 60)
+        status = parse_results(listing)
+        if not status:
+            return {"ran": True, "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}
+        unchecked = sum(1 for v in status.values() if v == "not checked")
+        if unchecked < len(status):
+            break
+        # mutmut's own first test run failed and nothing was tested. A test that reads the text
+        # of a source file fails on mutmut's rewritten copy of it: leave that test out and go again
+        failed = [t for t in FAILED.findall(out) if t not in aside]
+        if "failed to collect stats" not in out or not failed or len(aside) >= MAX_ASIDE:
+            tail = " ".join(out.strip().splitlines()[-3:])[:300]
+            error = f"mutmut checked no mutant ({unchecked} not checked): {tail}"
+            return {"ran": True, "engine": "mutmut", "blocking": False, "incomplete": incomplete,
+                    "error": error}  # fmt: skip
+        aside += failed
+    left_out = {"source_text_tests_left_out": aside} if aside else {}
     by_ac = ac_for_tests(implement)
     deadline = started + cap * 1.5  # reading results is cheap but each `show` starts a process
     survivors, counts = [], {"killed": 0, "survived": 0, "timeout": 0, "no_tests": 0, "other": 0}
@@ -200,7 +215,12 @@ def run_python(
     per_ac = {a: sorted(s["mutant"] for s in survivors if a in s["acs"]) for a in by_ac}
     return {
         "ran": True, "engine": "mutmut", "incomplete": incomplete,
-        "seconds": round(time.monotonic() - started, 1), **counts,
+        "seconds": round(time.monotonic() - started, 1), **counts, **left_out,
+        "summary": (
+            f"killed {counts['killed']}, survived {counts['survived']}, "
+            f"timeout {counts['timeout']}, no tests {counts['no_tests']}"
+            + (f"; {len(aside)} test(s) that read source text left out" if aside else "")
+        ),
         "survivors": survivors,
         "survivors_by_ac": {a: v for a, v in per_ac.items() if v},
         "uncovered_survivors": [s["mutant"] for s in survivors if not s["tests"]],
