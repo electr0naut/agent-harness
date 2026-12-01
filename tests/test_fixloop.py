@@ -471,6 +471,36 @@ def test_a_fix_pass_that_deletes_or_edits_a_base_test_is_detected(tmp_path):
     ]
 
 
+def test_a_fix_pass_may_add_tests_after_the_end_of_a_base_test_file(tmp_path):
+    from test_risk import head_of
+
+    r, git, base, first = two_heads(tmp_path)
+    old = r / "tests" / "test_old.py"
+    old.write_text(old.read_text() + "\n\ndef test_more():\n    assert True\n")
+    git("commit", "-qam", "fix")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == []
+
+
+def test_a_fix_pass_that_adds_a_line_inside_a_base_test_is_detected(tmp_path):
+    from test_risk import head_of
+
+    r, git, base, first = two_heads(tmp_path)
+    old = r / "tests" / "test_old.py"
+    old.write_text("def test_old():\n    return\n    assert True\n")  # nothing removed, test off
+    git("commit", "-qam", "fix")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == [
+        "tests/test_old.py"
+    ]
+    git("checkout", "-q", first)
+    old.write_text(
+        "import pytest\ndef test_old():\n    assert True\n"
+    )  # a line before the old text
+    git("commit", "-qam", "top")
+    assert fixloop.base_tests_changed(r, base, first, head_of(r), ["tests/*"]) == [
+        "tests/test_old.py"
+    ]
+
+
 def test_a_fix_pass_may_fix_a_test_the_first_attempt_added(tmp_path):
     from test_risk import head_of
 

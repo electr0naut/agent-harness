@@ -269,7 +269,8 @@ def test_the_new_actions_take_no_other_fields():
 TEST = "test/filters.test.js"
 V0 = "test('a', () => {});\ntest('old', () => {});\n"
 V1 = "test('a', () => {});\ntest('replaced', () => {});\n"
-ADDS = V1 + "test('added by the fix', () => {});\n"
+# above the old text: lines after its end alone are not an edit of a base test, and do not block
+ADDS = "test('added by the fix', () => {});\n" + V1
 DELETES = "test('replaced', () => {});\n"
 
 
@@ -348,13 +349,13 @@ def test_the_block_report_for_a_fix_pass_that_deletes_a_test(tmp_path):
 
 
 def test_a_long_diff_is_cut_with_the_count(tmp_path):
-    w, *_ = blocked_world(tmp_path, V1 + "".join(f"// line {i}\n" for i in range(600)))
+    w, *_ = blocked_world(tmp_path, "".join(f"// line {i}\n" for i in range(600)) + V1)
     fix = section(block_text(w), 2)
     assert "**Cut:** 400 of " in fix and " left out." in fix and "line 599" not in fix
 
 
 def test_the_diff_cannot_close_its_code_block(tmp_path):
-    w, *_ = blocked_world(tmp_path, V1 + "````\n@someone\n")
+    w, *_ = blocked_world(tmp_path, "````\n@someone\n" + V1)
     fix = section(block_text(w), 2)
     assert fix.split("\n", 1)[1].startswith("`````diff") and fix.rstrip().endswith("`````")
 

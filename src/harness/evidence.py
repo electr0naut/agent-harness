@@ -201,6 +201,8 @@ def ticket_report(ctx, entry: dict) -> tuple[str, str]:
         notes.append("**Warning:** the gate card was already completed, and not by the runner.")
     if result.get("ran_beside"):
         notes.append(f"**Warning:** cards ran during the hidden run: {result['ran_beside']}.")
+    if mut.get("error"):  # report-only, so the gates can pass without it: say so where it is read
+        notes.append("**Warning:** the mutation run gave no result; the gates passed without it.")
     risk = review.get("risk", {})
     start = _window_start(ctx, entry)
     end = float(entry.get("scribe_done_at") or time.time())

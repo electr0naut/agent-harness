@@ -375,6 +375,17 @@ def test_evidence_and_block_reports_read_nothing_from_a_work_folder(w):
     assert "needs a person" in next(iter(block[0]["files"].values()))
 
 
+def test_evidence_warns_when_the_mutation_run_gave_no_result(w):
+    w.load("FXL-9")
+    w.land("FXL-9")
+    pipeline.finish_pass(w.ctx())
+    warning = "**Warning:** the mutation run gave no result"
+    assert warning not in evidence.ticket_report(w.ctx(), w.entry("FXL-9"))[0]
+    failed = {"ran": True, "error": "stryker wrote no report (exit 1): x"}
+    records.save("FXL-9", "gates", {"passed": True, "mutation": failed}, w.root)
+    assert warning in evidence.ticket_report(w.ctx(), w.entry("FXL-9"))[0]
+
+
 def test_one_block_report_per_block_event_and_again_for_a_re_block(w):
     w.load("FXL-9")
     triage = w.board.find("FXL-9 · triage")["id"]

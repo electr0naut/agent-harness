@@ -169,13 +169,27 @@ def load_proofs(entry: dict, root: Path | None = None) -> list[dict]:
 BASE_TESTS_BLOCK = "the fix pass edited or deleted tests that exist on base"
 
 
+def appended_only(tr: Path, first_head: str, head: str, path: str) -> bool:
+    """True when `path` at `head` is its text at `first_head` with whole lines added after it."""
+    from .gates import _git
+
+    listed = _git(tr, "ls-tree", "-r", "--name-only", "-z", head, "--", path).split("\0")
+    if path not in listed:  # deleted by the fix pass
+        return False
+    before = _git(tr, "show", f"{first_head}:{path}")
+    after = _git(tr, "show", f"{head}:{path}")
+    return before.endswith("\n") and len(after) > len(before) and after.startswith(before)
+
+
 def base_tests_changed(
     tr: Path, base: str, first_head: str, head: str, globs: list[str]
 ) -> list[str]:
-    """Test files that exist on `base` and differ between the first attempt's head and `head`.
+    """Test files that exist on `base` and that the fix pass edited or deleted.
 
     A test the ticket added in its first attempt is not on `base`, so it can still be fixed; a test
     that was already on `base` may not be edited or deleted by the fix pass (a person decides).
+    Lines added after the end of such a file are new tests beside the old ones, which stay as they
+    were and still have to pass, so that alone is not an edit (Ubay Gonzalez, 2026-12-01).
     """
     from .gates import _git, is_test_file
 
@@ -184,7 +198,12 @@ def base_tests_changed(
         tr, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
         first_head, head,
     ).split("\0")  # fmt: skip
-    return sorted(p for p in changed if p and p in on_base and is_test_file(p, globs))
+    return sorted(
+        p
+        for p in changed
+        if p and p in on_base and is_test_file(p, globs)
+        and not appended_only(tr, first_head, head, p)
+    )  # fmt: skip
 
 
 def fix_pass_test_violations(
