@@ -545,8 +545,9 @@ def proof_outcome(
         return True, "assertion failed"
     if re.match(r"(Failed:\s*)?DID NOT RAISE\b", first):
         return True, "expected exception not raised"
-    exc = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(Error|Exception)\b", first)
-    if exc and exc.group(0) in finding_failure:
+    # the name may carry its module: Python prints `_csv.Error` where a finding says `csv.Error`
+    exc = re.match(r"(?:(?:[A-Za-z_]\w*\.)+\w*|[A-Za-z_]\w*)(Error|Exception)\b", first)
+    if exc and (exc.group(0) in finding_failure or exc.group(0).lstrip("_") in finding_failure):
         return True, f"{exc.group(0)} named in the finding"
     return None, f"test failed with {first[:80]!r}, not an assertion"
 

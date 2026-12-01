@@ -550,6 +550,15 @@ def test_did_not_raise_is_proof_but_bare_fail_is_not(tmp_path):
     assert proof_outcome(_junit(tmp_path, "Failed: boom"), "x")[0] is None
 
 
+def test_an_exception_the_finding_names_with_its_module_is_proof(tmp_path):
+    xml = _junit(tmp_path, "_csv.Error: field larger than field limit (131072)")
+    ok, why = proof_outcome(xml, "read raises csv.Error on a long field")
+    assert ok is True and why == "_csv.Error named in the finding"
+    assert proof_outcome(xml, "read raises `_csv.Error`")[0] is True
+    assert proof_outcome(xml, "read returns the wrong count")[0] is None
+    assert proof_outcome(_junit(tmp_path, "Error: boom"), "an Error is raised")[0] is None
+
+
 def test_refuter_gets_read_only_tools_and_a_checkout_of_head(world):
     seen = {}
     inner = fake_claude()
