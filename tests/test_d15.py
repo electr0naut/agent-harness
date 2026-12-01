@@ -129,6 +129,26 @@ def test_hold_then_release_each_once(w):
     assert w.run()[0].startswith("rejected D-20261126-3") and w.board.verbs().count("complete") == 1
 
 
+def test_a_ticket_held_again_after_a_release_can_be_released_again(w):
+    w.decide("D-20261126-1", "hold", key="FXL-4")
+    w.decide("D-20261126-2", "release", key="FXL-4")
+    w.decide("D-20261126-3", "hold", key="FXL-4")
+    w.decide("D-20261126-4", "release", key="FXL-4")
+    assert [x.split()[0] for x in w.run()] == ["applied"] * 4
+    holds = [c for c in w.board.cards.values() if c["title"] == "hold before FXL-4"]
+    assert [c["status"] for c in holds] == ["done", "done"]
+    w.decide("D-20261126-5", "release", key="FXL-4")
+    assert "is already released" in w.run()[0]
+
+
+def test_a_ticket_with_a_hold_cannot_be_held_twice(w):
+    w.decide("D-20261126-1", "hold", key="FXL-4")
+    w.decide("D-20261126-2", "release", key="FXL-4")
+    w.decide("D-20261126-3", "hold", key="FXL-4")
+    w.decide("D-20261126-4", "hold", key="FXL-4")
+    assert "already has a hold" in w.run()[3]
+
+
 @pytest.mark.parametrize(
     "content, why",
     [

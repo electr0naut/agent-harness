@@ -202,6 +202,13 @@ def parse(text: str, decision_id: str) -> dict:
     return d
 
 
+def _hold_card(cards: list[dict], key: str) -> dict | None:
+    """The hold before a ticket: the one still holding, else the last one released.
+    A ticket held, released and held again has a released card under the same title."""
+    mine = [c for c in cards if c.get("title") == hold_title(key)]
+    return _one([c for c in mine if c.get("status") != "done"] or mine[-1:], hold_title(key))
+
+
 def _cards(kanban: Kanban) -> list[dict]:
     return [c for c in json.loads(kanban(["list", "--json"])) if c.get("status") != "archived"]
 
@@ -459,7 +466,7 @@ class Applier:
             raise HarnessError(f"{d['key']} has no triage card")
         if triage["status"] != "todo":
             raise HarnessError(f"{d['key']} triage is {triage['status']}: only a waiting one")
-        old = _one(cards, hold_title(d["key"]))
+        old = _hold_card(cards, d["key"])
         if old is not None and old["status"] != "done":
             raise HarnessError(f"{d['key']} already has a hold ({old['id']})")
         folder = self.kit / "work" / "cards" / d["key"]
@@ -474,7 +481,7 @@ class Applier:
 
     def _release(self, d: dict) -> str:
         cards = _cards(self.kanban)
-        card = _one(cards, hold_title(d["key"]))
+        card = _hold_card(cards, d["key"])
         if card is None or card["status"] == "done":
             held = self._release_gate(d, cards)
             if held:
