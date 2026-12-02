@@ -36,3 +36,6 @@ cmd = "docker exec --user hermes --workdir {cwd} hermes /srv/lab/agent-harness/d
 [mutation]
 engine = "mutmut"
 cmd = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/mutmut"
+# Every test session starts its own PostgreSQL. With one mutmut worker per CPU core most mutants
+# missed mutmut's time limit (RCD-9: 215 of 236 counted as timeouts), so the workers are capped.
+max_children = 2

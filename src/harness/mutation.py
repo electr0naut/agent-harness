@@ -125,6 +125,12 @@ def run_python(
     if not cmd:
         raise HarnessError("mutation.cmd is not set")
     cap = int(m.get("time_cap_s", 300))
+    workers = m.get("max_children")
+    if workers is not None and (type(workers) is not int or workers < 1):
+        raise HarnessError(f"[mutation] max_children must be a whole number above 0: {workers!r}")
+    # mutmut starts one worker per CPU core. When every test session starts its own database, that
+    # many at once miss mutmut's time limit and the mutants count as timeouts, not as measured
+    go = f"{cmd} run" if workers is None else f"{cmd} run --max-children {workers}"
     src = sorted(
         p for p in changed if p.endswith(".py") and not is_test(p, test_globs) and changed[p]
     )
@@ -158,7 +164,7 @@ def run_python(
             + "".join(f"  --deselect={t}\n" for t in aside)
             + "also_copy =\n" + "".join(f"  {a}\n" for a in also)
         )  # fmt: skip
-        code, out = run(f"{cmd} run", wt, cap)
+        code, out = run(go, wt, cap)
         incomplete = code == 124
         _, listing = run(f"{cmd} results --all true", wt, 60)
         status = parse_results(listing)

@@ -678,3 +678,36 @@ def test_a_failed_first_run_that_names_no_new_test_is_not_repeated(pkg):
     fake = StatsFailThenPass(99, line="FAILED tests/test_src.py::test_same - AssertionError")
     rep = run(pkg, fake)
     assert "checked no mutant" in rep["error"] and fake.runs == 2
+
+
+class Recording(FakeMutmut):
+    def __call__(self, command, cwd, timeout):
+        self.runs = [*getattr(self, "runs", []), command]
+        if " run --max-children " in command:
+            command = command.split(" --max-children ")[0]
+        return super().__call__(command, cwd, timeout)
+
+
+def test_mutmut_runs_with_the_configured_number_of_workers(pkg):
+    base = fake_for(pkg)
+    fake = Recording(shows=base.shows, tests=base.tests)
+    cfg = {**CFG, "mutation": {**CFG["mutation"], "max_children": 2}}
+    rep = run(pkg, fake, cfg=cfg)
+    assert [c for c in fake.runs if " run" in c] == [
+        f"{CFG['mutation']['cmd']} run --max-children 2"
+    ]
+    assert rep["killed"] == 1
+
+
+def test_mutmut_runs_with_its_own_number_of_workers_when_none_is_configured(pkg):
+    base = fake_for(pkg)
+    fake = Recording(shows=base.shows, tests=base.tests)
+    run(pkg, fake)
+    assert [c for c in fake.runs if c.endswith(" run")] == [f"{CFG['mutation']['cmd']} run"]
+
+
+@pytest.mark.parametrize("value", [0, -1, "2", 1.5, True])
+def test_a_worker_count_that_is_not_a_whole_number_above_zero_is_refused(pkg, value):
+    cfg = {**CFG, "mutation": {**CFG["mutation"], "max_children": value}}
+    with pytest.raises(HarnessError, match="max_children"):
+        run(pkg, fake_for(pkg), cfg=cfg)
