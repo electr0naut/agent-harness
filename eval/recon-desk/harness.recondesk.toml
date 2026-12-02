@@ -39,3 +39,7 @@ cmd = "/srv/lab/agent-harness/deps/recon-desk/venv/bin/mutmut"
 # Every test session starts its own PostgreSQL. With one mutmut worker per CPU core most mutants
 # missed mutmut's time limit (RCD-9: 215 of 236 counted as timeouts), so the workers are capped.
 max_children = 2
+# PostgreSQL servers start one at a time on a machine (the package takes a machine-wide lock), so a
+# mutation run takes about as long as starting one server per mutant, however many workers there
+# are. RCD-9's 239 mutants did not fit in the default 900 seconds.
+time_cap_s = 1800
