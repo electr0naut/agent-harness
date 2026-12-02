@@ -650,6 +650,45 @@ def filter_findings(findings: list[dict], cfg: dict, changed: dict[str, set[int]
     return kept, dropped
 
 
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2}
+
+
+def over_limit(kept: list[dict], cfg: dict) -> list[str]:
+    """`[review] max_findings`: the ids of the findings beyond the limit, least serious first out.
+
+    The limit bounds what one ticket's review can cost. A finding beyond it is not refuted or
+    proved, and is then treated like one the budget skipped: a serious one blocks, it is never
+    approved unreviewed."""
+    limit = cfg.get("review", {}).get("max_findings")
+    if limit is None:
+        return []
+    if type(limit) is not int or limit < 1:
+        raise HarnessError(f"[review] max_findings must be a whole number above 0: {limit!r}")
+    ranked = sorted(kept, key=lambda f: (SEVERITY_ORDER.get(f["severity"], 3), -f["confidence"]))
+    return [f["id"] for f in ranked[limit:]]
+
+
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def step_settings(cfg: dict, step: str | None) -> dict:
+    """The model and effort of `[claude.steps.<step>]`, as keyword arguments for the Claude call."""
+    table = cfg.get("claude", {}).get("steps", {}).get(step, {}) if step else {}
+    out = {}
+    for name in ("model", "effort"):
+        value = table.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value or value.startswith("-"):
+            raise HarnessError(f"[claude.steps.{step}] {name} must be a name: {value!r}")
+        if name == "effort" and value not in EFFORTS:
+            raise HarnessError(
+                f"[claude.steps.{step}] effort must be one of {', '.join(EFFORTS)}: {value!r}"
+            )
+        out[name] = value
+    return out
+
+
 def excerpt(repo: Path, head: str, file: str, line: int, radius: int = 20) -> str:
     lines = _git(repo, "show", "--no-textconv", f"{head}:{file}").splitlines()
     lo, hi = max(0, line - 1 - radius), min(len(lines), line + radius)
@@ -712,10 +751,13 @@ class Runner:
         cwd: Path | None = None,
         tools: list[str] | None = None,
         budget: float | None = None,
+        step: str | None = None,
     ):
         """One Claude call. `budget` (the spec pass only) replaces the per-call limit for this call;
-        the card's overall budget still applies. On the fallback (D27 part 2) the same question
-        goes to the second model, with the sources in place of the file tool, and costs nothing."""
+        the card's overall budget still applies. `step` names the `[claude.steps.<step>]` table
+        whose model and effort this call uses; a step with no table runs on `[claude] model`. On
+        the fallback (D27 part 2) the same question goes to the second model, with the sources in
+        place of the file tool, and costs nothing."""
         if self.second_since is not None:
             return self.second.call(fallback.NO_TOOLS + prompt + self.second_pack, schema)
         cap = float(self.cfg.get("review", {}).get("max_usd_per_card", 3.0))
@@ -724,10 +766,10 @@ class Runner:
             raise BudgetError(
                 f"review budget of ${cap:.2f} per card would be exceeded (spent ${self.cost:.2f})"
             )
+        extra = step_settings(self.cfg, step)
         if budget:
-            result, cost = self.claude(prompt, schema, cwd, tools, budget=budget)
-        else:
-            result, cost = self.claude(prompt, schema, cwd, tools)
+            extra["budget"] = budget
+        result, cost = self.claude(prompt, schema, cwd, tools, **extra)
         self.cost += cost
         return result
 
@@ -749,7 +791,9 @@ class Runner:
             + excerpt(self.tr, self.sha, f["file"], f["line"])
         )
         with worktree(self.tr, self.sha, self.kit / "work" / "prove") as wt:
-            res = self._claude(prompt, schema, wt, ["Read"])  # reading executes nothing
+            res = self._claude(
+                prompt, schema, wt, ["Read"], step="refute"
+            )  # reading executes nothing
         validate(res, schema)
         for r in res["refutations"]:
             if r["finding_id"] == f["id"]:
@@ -879,7 +923,7 @@ class Runner:
             if written:
                 schema = fallback.proof_schema(schema)
                 prompt += fallback.PROVE_NOTE
-            res = self._claude(prompt, schema, scratch, tools)
+            res = self._claude(prompt, schema, scratch, tools, step="prove")
             validate(res, schema)
             test_source = res.pop("test_source", "")
             if res["could_not_prove_because"] or not res["test_id"]:
@@ -1037,7 +1081,11 @@ class Runner:
         refutations, proofs, skipped = {}, {}, []
         tier = self.tier(key)
         skip_refute = risk.skip_refuter(tier["tier"], kept, risk.enabled(self.cfg))
+        beyond = [] if skip_refute else over_limit(kept, self.cfg)
         for f in [] if skip_refute else kept:
+            if f["id"] in beyond:
+                skipped.append(f["id"])
+                continue
             try:
                 refutations[f["id"]] = self.refute(f, criteria)
             except BudgetError:
@@ -1063,7 +1111,8 @@ class Runner:
             "refutations": list(refutations.values()),
             "proofs": list(proofs.values()),
             "decision": decision,
-            "skipped_budget": skipped,
+            "skipped_budget": [i for i in skipped if i not in beyond],
+            "skipped_limit": beyond,
             "risk": {**tier, "refuter_skipped": skip_refute},
             "diff_chars": plan["diff_chars"],
             "excluded": plan["excluded"],
@@ -1386,6 +1435,8 @@ class Runner:
             f"{len(d['notes'])} notes, {len(report['skipped_budget'])} skipped for budget; "
             f"${report['cost_usd']}"
         ) + fallback.said(report)
+        if report["skipped_limit"]:
+            summary += f"; {len(report['skipped_limit'])} beyond the findings limit, not reviewed"
         if "reviewer" in report:
             self.events.append(f"{key}:{fallback.said(report)}")
         if (
@@ -1462,12 +1513,13 @@ def make_claude(cfg: dict, use_log: Path | None = None) -> Claude:
     """`use_log`: where each successful call's cost and window are noted; None notes nothing."""
     cl = cfg.get("claude", {})
 
-    def call(prompt, schema, cwd, tools, budget=None):
+    def call(prompt, schema, cwd, tools, budget=None, model=None, effort=None):
         argv = [
             cl.get("bin", "claude"),
             "-p",
             "--model",
-            cl.get("model", "sonnet"),
+            model or cl.get("model", "sonnet"),
+            *(["--effort", effort] if effort else []),
             "--max-budget-usd",
             str(budget or cl.get("max_usd_per_call", 0.75)),
             "--output-format",

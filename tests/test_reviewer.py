@@ -900,3 +900,107 @@ def test_the_prover_prompt_names_the_projects_test_folder_and_id_format(world):
     r.prove(FINDING)
     assert "under test/" in seen["prompt"] and "Vitest test id" in seen["prompt"]
     assert "`vitest list`" in seen["prompt"] and "test/a.test.js > g > x" in seen["prompt"]
+
+
+def recording_claude(seen):
+    inner = fake_claude()
+
+    def call(prompt, schema, cwd, tools, **kw):
+        seen.append(("refute" if "refutations" in schema["properties"] else "prove", kw))
+        return inner(prompt, schema, cwd, tools)
+
+    return call
+
+
+def test_refute_and_prove_run_on_the_model_and_effort_of_their_step(world):
+    kit, repo, run, cfg = world
+    cfg["claude"] = {
+        "steps": {
+            "refute": {"model": "claude-opus-5-5", "effort": "medium"},
+            "prove": {"model": "claude-sonnet-5-5", "effort": "high"},
+        }
+    }
+    seen = []
+    r, k, run = runner((kit, repo, run, cfg), [FINDING], claude=recording_claude(seen))
+    r.run_once()
+    assert seen == [
+        ("refute", {"model": "claude-opus-5-5", "effort": "medium"}),
+        ("prove", {"model": "claude-sonnet-5-5", "effort": "high"}),
+    ]
+
+
+def test_a_step_with_no_table_gets_no_model_or_effort(world):
+    seen = []
+    r, k, run = runner(world, [FINDING], claude=recording_claude(seen))
+    r.run_once()
+    assert seen == [("refute", {}), ("prove", {})]
+
+
+@pytest.mark.parametrize(
+    "table", [{"effort": "extreme"}, {"model": "--dangerously-skip-permissions"}, {"model": 5}]
+)
+def test_a_step_table_with_a_bad_value_is_refused(table):
+    with pytest.raises(HarnessError, match="claude.steps.refute"):
+        reviewer.step_settings({"claude": {"steps": {"refute": table}}}, "refute")
+
+
+def test_make_claude_passes_model_and_effort_to_the_cli_only_when_given(monkeypatch):
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv[2 : argv.index("--max-budget-usd")])
+        out = json.dumps({"structured_output": {}, "total_cost_usd": 0.1})
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(reviewer.subprocess, "run", fake_run)
+    call = reviewer.make_claude({"claude": {}})
+    call("p", {}, None, None)
+    call("p", {}, None, None, model="claude-opus-5-5", effort="medium")
+    assert seen == [
+        ["--model", "sonnet"],
+        ["--model", "claude-opus-5-5", "--effort", "medium"],
+    ]
+
+
+def test_findings_beyond_the_limit_are_the_least_serious_then_least_confident():
+    found = [
+        {"id": "F1", "severity": "medium", "confidence": 95},
+        {"id": "F2", "severity": "high", "confidence": 60},
+        {"id": "F3", "severity": "critical", "confidence": 55},
+        {"id": "F4", "severity": "high", "confidence": 90},
+    ]
+    assert reviewer.over_limit(found, {"review": {"max_findings": 2}}) == ["F2", "F1"]
+    assert reviewer.over_limit(found, {"review": {}}) == []
+    assert reviewer.over_limit(found, {"review": {"max_findings": 9}}) == []
+
+
+@pytest.mark.parametrize("value", [0, -2, "3", True])
+def test_a_findings_limit_that_is_not_a_whole_number_above_zero_is_refused(value):
+    with pytest.raises(HarnessError, match="max_findings"):
+        reviewer.over_limit([], {"review": {"max_findings": value}})
+
+
+def test_a_high_finding_beyond_the_limit_is_not_reviewed_and_blocks(world):
+    kit, repo, run, cfg = world
+    before = git(repo, "rev-parse", "main")
+    cfg["review"]["max_findings"] = 1
+    second = {**FINDING, "id": "F2", "confidence": 85}
+    seen = []
+    r, k, run = runner((kit, repo, run, cfg), [FINDING, second], claude=recording_claude(seen))
+    assert r.run_once() == "blocked t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["skipped_limit"] == ["F2"] and report["skipped_budget"] == []
+    assert "F2" in report["decision"]["blocking_unproven"]
+    assert [step for step, _ in seen] == ["refute", "prove"]
+    assert git(repo, "rev-parse", "main") == before
+
+
+def test_a_medium_finding_beyond_the_limit_is_a_note(world):
+    kit, repo, run, cfg = world
+    cfg["review"]["max_findings"] = 1
+    medium = {**FINDING, "id": "F2", "severity": "medium"}
+    r, k, run = runner((kit, repo, run, cfg), [FINDING, medium], claude=fake_claude("refuted"))
+    assert r.run_once() == "completed t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["skipped_limit"] == ["F2"] and "F2" in report["decision"]["notes"]
+    assert "1 beyond the findings limit" in k.calls[-1][k.calls[-1].index("--summary") + 1]
