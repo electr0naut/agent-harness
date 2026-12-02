@@ -104,6 +104,86 @@ def test_the_list_order_is_kept_and_a_later_load_waits_on_the_open_gate(p):
     assert "triage waits on accept FXL-14" in second
 
 
+def queue_of_three(p):
+    """FXL-14 landed; FXL-15 is held and FXL-16 waits behind it."""
+    commit = p.tickets(
+        FXL_14=ticket("FXL-14"), FXL_15=ticket("FXL-15"), FXL_16=ticket("FXL-16", ["FXL-15"])
+    )
+    p.decide("load_tickets", tickets=["FXL-14", "FXL-15", "FXL-16"], commit=commit)
+    p.decide("hold", key="FXL-15")
+    p.run()
+    for stage in ("triage", "planner", "implementer", "gatekeeper", "reviewer", "scribe"):
+        p.board(["complete", p.board.find(f"FXL-14 · {stage}")["id"]])
+    p.board(["complete", p.board.find("accept FXL-14")["id"]])
+
+
+def test_a_load_before_a_waiting_ticket_runs_ahead_of_it(p):
+    # RCD-6A on 2026-12-01: a fix ticket loaded at the end waited on the last ticket, which
+    # waited on a held one, which waited on the fix
+    queue_of_three(p)
+    commit = p.tickets(FXL_14A=ticket("FXL-14A", ["FXL-14"]))
+    p.decide("load_tickets", tickets=["FXL-14A"], commit=commit, before="FXL-15")
+    line = p.run()[-1]
+    assert "FXL-14A: triage" in line and "FXL-15 now waits on FXL-14A" in line, line
+    assert "accept FXL-16" not in line
+    new, old = p.board.find("FXL-14A · triage"), p.board.find("FXL-15 · triage")
+    assert p.board.find("accept FXL-16")["id"] not in new["parents"]
+    assert p.board.find("accept FXL-14A")["id"] in old["parents"]
+    assert p.board.status("FXL-14A · triage") == "ready"
+    assert p.board.status("FXL-15 · triage") == "todo"
+
+
+def test_a_load_before_a_ticket_waits_on_what_that_ticket_waits_on(p):
+    commit = p.tickets(FXL_14=ticket("FXL-14"), FXL_15=ticket("FXL-15"))
+    p.decide("load_tickets", tickets=["FXL-14", "FXL-15"], commit=commit)
+    p.run()
+    commit = p.tickets(FXL_14A=ticket("FXL-14A"), FXL_14B=ticket("FXL-14B"))
+    p.decide("load_tickets", tickets=["FXL-14A", "FXL-14B"], commit=commit, before="FXL-15")
+    line = p.run()[-1]
+    gate = {k: p.board.find(f"accept {k}")["id"] for k in ("FXL-14", "FXL-14A", "FXL-14B")}
+    assert gate["FXL-14"] in p.board.find("FXL-14A · triage")["parents"], line
+    assert gate["FXL-14A"] in p.board.find("FXL-14B · triage")["parents"]
+    assert gate["FXL-14B"] in p.board.find("FXL-15 · triage")["parents"]
+    assert p.board.status("FXL-14A · triage") == "todo"
+
+
+@pytest.mark.parametrize(
+    ("before", "said"),
+    [("FXL-14", "its triage is done, not todo"), ("FXL-99", "FXL-99 has no triage card")],
+)
+def test_a_load_before_a_ticket_that_started_or_is_unknown_loads_nothing(p, before, said):
+    queue_of_three(p)
+    commit = p.tickets(FXL_14A=ticket("FXL-14A"))
+    p.decide("load_tickets", tickets=["FXL-14A"], commit=commit, before=before)
+    line = p.run()[-1]
+    assert line.startswith("rejected") and said in line, line
+    assert "FXL-14A · triage" not in titles(p.board)
+
+
+def test_a_load_at_the_end_is_refused_while_an_inserted_ticket_is_open(p):
+    queue_of_three(p)
+    commit = p.tickets(FXL_14A=ticket("FXL-14A"), FXL_17=ticket("FXL-17"))
+    p.decide("load_tickets", tickets=["FXL-14A"], commit=commit, before="FXL-15")
+    p.decide("load_tickets", tickets=["FXL-17"], commit=commit)
+    first, second = p.run()[-2:]
+    assert first.startswith("applied"), first
+    assert second.startswith("rejected") and "FXL-15 waits on it" in second, second
+    assert "FXL-17 · triage" not in titles(p.board)
+
+
+def test_before_is_a_ticket_key_and_only_a_load_takes_it():
+    base = {"id": "D-20261127-1", "key": "FXL-14", "reason": "r"}
+    load = {"action": "load_tickets", "tickets": ["FXL-14"], "commit": "7" * 40}
+    assert decisions.parse(json.dumps(base | load | {"before": "FXL-15"}), base["id"])
+    for extra in (
+        load | {"before": "not a key"},
+        load | {"before": 7},
+        {"action": "hold", "before": "FXL-15"},
+    ):
+        with pytest.raises(decisions.HarnessError):
+            decisions.parse(json.dumps(base | extra), base["id"])
+
+
 def test_the_files_come_from_the_named_commit(p):
     old = p.tickets(FXL_14=ticket("FXL-14"))
     p.tickets(FXL_14=ticket("FXL-14").replace("title FXL-14", "changed later"))

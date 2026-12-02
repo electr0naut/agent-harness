@@ -244,6 +244,7 @@ def load(
     hold: str | None = None,
     gate: bool = False,
     as_given: bool = False,
+    first_waits: list[str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Create the cards. Returns {KEY: {"ticket": id, "triage": id, ..., "scribe": id}}.
 
@@ -258,6 +259,9 @@ def load(
     scribe. Whatever follows a ticket waits on that card, which only the runner completes, after the
     hidden suite has run. The first ticket of a load also waits on the last open gate of the
     repository, so a new load never starts beside an unfinished ticket.
+
+    `first_waits` (D31) replaces that last open gate: the cards the first ticket waits on when the
+    load goes in front of a ticket that is already in the queue.
     """
     cards: dict[str, dict[str, str]] = {}
     cdir = kit / "work" / "cards"
@@ -278,9 +282,12 @@ def load(
         (cdir / "hold.md").write_text(f"Hold: {hold}\nComplete this card to let the queue start.\n")
         prev_scribe = create_card(kanban, f"HOLD: {hold}", cdir / "hold.md", f"hold:{hold}")
         cards["_hold"] = {"hold": prev_scribe}
-    before: str | None = None  # an earlier load's open gate, for this load's first ticket
-    if gate and not dry_run:
-        before = pipeline.open_gate(repo.name, pipeline.board(kanban), trusted_root)
+    before: list[str] = []  # what an earlier load leaves for this load's first ticket to wait on
+    if first_waits is not None:
+        before = list(first_waits)
+    elif gate and not dry_run:
+        last = pipeline.open_gate(repo.name, pipeline.board(kanban), trusted_root)
+        before = [last] if last else []
     for t in sequence():  # a blocker may already be on the board
         tdir = cdir / t.key
         ids: dict[str, str] = {}
@@ -304,7 +311,7 @@ def load(
             parents = [prev]
             if stage == "triage":
                 parents += [dep_scribe(kanban, cards, d) for d in t.blocked_by]
-                for wait in (prev_scribe, before):
+                for wait in (prev_scribe, *before):
                     if wait and wait not in parents:
                         parents.append(wait)
             ids[stage] = create_card(
@@ -330,7 +337,7 @@ def load(
             )
             pipeline.register(t.key, repo.name, ids, trusted_root)  # host-only
         cards[t.key] = ids
-        before = None
+        before = []
         prev_scribe = ids["accept"] if gate else ids["scribe"]
     return cards
 

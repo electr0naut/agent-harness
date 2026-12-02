@@ -62,6 +62,8 @@ ACTIONS: dict[str, tuple[str, ...]] = {
     "rerun_mutation": (),  # D25
     "refresh_cards": (),
 }
+# D31: `before` puts a load in front of a ticket that waits in the queue, instead of at its end
+OPTIONAL = {"load_tickets": ("before",)}
 LISTS = ("files", "tests", "tickets")  # the fields that are lists of strings
 MAX_LINE = 400
 LONG_LINE = {"load_tickets": 3000}  # its result names cards for every ticket
@@ -179,7 +181,7 @@ def parse(text: str, decision_id: str) -> dict:
     if missing:
         raise HarnessError(f"missing field(s): {', '.join(missing)}")
     # optional: the repository the decision is about, when it is not [decisions] work_repo
-    extra = sorted(set(d) - set(need) - {"repo"})
+    extra = sorted(set(d) - set(need) - {"repo", *OPTIONAL.get(action, ())})
     if extra:
         raise HarnessError(f"unexpected field(s) for {action}: {', '.join(extra)[:80]}")
     for f in need:
@@ -188,6 +190,10 @@ def parse(text: str, decision_id: str) -> dict:
     if d["id"] != decision_id:
         raise HarnessError(f"id {d['id'][:40]!r} does not match the file name")
     keys.check_key(d["key"])
+    if "before" in d:
+        if not isinstance(d["before"], str):
+            raise HarnessError("before must be a ticket key")
+        keys.check_key(d["before"], "ticket key")
     if "repo" in d and not (isinstance(d["repo"], str) and REPO_RE.fullmatch(d["repo"])):
         raise HarnessError("repo must be the name of a configured repository")
     if "card" in d and not CARD_RE.fullmatch(d["card"]):
@@ -340,15 +346,60 @@ class Applier:
             out.append(ticket)
         return out
 
+    def _open_parents(self, card: dict, cards: list[dict], prefix: str) -> list[dict]:
+        """The parents of `card` that are not done and whose title starts with `prefix`."""
+        parents = json.loads(self.kanban(["show", card["id"], "--json"])).get("parents", [])
+        return [
+            c
+            for c in cards
+            if c["id"] in parents
+            and c.get("status") != "done"
+            and str(c.get("title", "")).startswith(prefix)
+        ]
+
+    def _load_place(self, d: dict, gated: bool) -> tuple[dict | None, list[str] | None]:
+        """Where the load goes. With `before`: that ticket's triage card, which must not have
+        started, and the open gates it waits on, which the load's first ticket waits on in its
+        place. Without: the end of the queue, refused when the newest open ticket is not the end
+        (a load was put in front of another), since the load would then start out of turn."""
+        cards = _cards(self.kanban)
+        if "before" in d:
+            triage = _one(cards, f"{d['before']} · triage")
+            if triage is None:
+                raise HarnessError(f"{d['before']} has no triage card on the board")
+            if triage.get("status") != "todo":
+                raise HarnessError(
+                    f"nothing can be loaded before {d['before']}: its triage is "
+                    f"{triage.get('status')}, not todo (hold the ticket first)"
+                )
+            return triage, [c["id"] for c in self._open_parents(triage, cards, "accept ")]
+        if gated:
+            last = pipeline.open_gate(self.s.work_repo, {c["id"]: c for c in cards}, self.root)
+            for c in cards:
+                title = str(c.get("title", ""))
+                if last and title.endswith(" · triage") and c.get("status") == "todo":
+                    if any(g["id"] == last for g in self._open_parents(c, cards, "accept ")):
+                        raise HarnessError(
+                            f"the newest open ticket is not the last in the queue: "
+                            f"{title.split(' · ')[0]} waits on it. Name `before`, or load when "
+                            "that ticket has landed"
+                        )
+        return None, None
+
     def _load_tickets(self, d: dict) -> str:
         tickets = self._read_tickets(d)
         repo = self.kit / "work" / self.s.work_repo
         before = len(pipeline.read_registry(self.root))
+        gated = bool(self.cfg.get("pipeline", {}).get("enabled", False))
+        ahead_of, first_waits = self._load_place(d, gated)
         try:
             cards = loader.load(
                 tickets, self.kanban, repo, self.kit, trusted_root=self.root,
-                gate=bool(self.cfg.get("pipeline", {}).get("enabled", False)), as_given=True,
+                gate=gated, as_given=True, first_waits=first_waits,
             )  # fmt: skip
+            if ahead_of:
+                last = cards[tickets[-1].key]
+                self.kanban(["link", last.get("accept", last["scribe"]), ahead_of["id"]])
         except (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             done = [e["key"] for e in pipeline.read_registry(self.root)[before:]]
             raise HarnessError(
@@ -370,6 +421,8 @@ class Applier:
                 f"{t.key}: triage {ids['triage']}{gate}, triage waits on "
                 f"{', '.join(waits) or 'nothing'}"
             )
+        if ahead_of:
+            out.append(f"{d['before']} now waits on {tickets[-1].key}")
         return f"loaded {len(tickets)} ticket(s) from {d['commit'][:12]}. " + ". ".join(out)
 
     def _rerun_mutation(self, d: dict) -> str:
