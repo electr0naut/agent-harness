@@ -27,6 +27,16 @@ allowed_tools = [
   "Bash(ls *)",
 ]
 
+# Refuting and proving decide whether a ticket is blocked, so they run on a named model version at
+# high effort, not on whatever the `sonnet` alias points to that day.
+[claude.steps.refute]
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[claude.steps.prove]
+model = "claude-sonnet-5-5"
+effort = "high"
+
 [commands]
 lint = "/srv/lab/agent-harness/.venv/bin/ruff check ."
 typecheck = ""

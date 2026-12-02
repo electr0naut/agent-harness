@@ -90,3 +90,12 @@ def test_fix_lens_review_card_budget_leaves_room_for_the_proofs():
     cfg = tomllib.loads((KIT / "eval/fix-lens/harness.fixlens.toml").read_text())
     assert cfg["review"]["max_usd_per_card"] == 5.0
     assert "spec_budget_usd" not in cfg["review"]  # the spec budget keeps its default
+
+
+def test_host_config_pins_the_model_and_effort_of_refuting_and_proving():
+    from harness import reviewer
+
+    host = tomllib.loads((KIT / "harness.host.toml").read_text())
+    pinned = {"model": "claude-sonnet-5-5", "effort": "high"}
+    assert reviewer.step_settings(host, "refute") == pinned
+    assert reviewer.step_settings(host, "prove") == pinned
