@@ -56,4 +56,7 @@ engine = "stryker"
 # D22: tests that judge the text of the source files. Stryker rewrites the files it mutates, so they
 # are left out of its runs only; the gates still run them on the real code. Exact paths, each must
 # exist. (Here and not in harness.host.toml: the gates, in the container, read this file.)
-source_text_tests = ["test/static-checks.test.js"]
+# test/filework.test.js: test_worker_offline_wrapper_forwards_and_posts audits the source of
+# filework.js and worker.js for `new Function` (FXL-72 was blocked by it; likely FXL-64 to FXL-69's
+# "stryker wrote no report" too). Until that audit moves into static-checks, the whole file is left out.
+source_text_tests = ["test/static-checks.test.js", "test/filework.test.js"]

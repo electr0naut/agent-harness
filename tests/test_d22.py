@@ -251,9 +251,10 @@ def test_the_gates_still_run_the_listed_test(tmp_path):
     assert report["mutation"]["source_text_tests_left_out"] == [CHECK]  # only Stryker did not
 
 
-def test_fix_lens_lists_its_static_check():
+def test_fix_lens_lists_its_source_text_tests():
+    """static-checks, and filework: its worker test audits filework.js for `new Function`."""
     overlay = tomllib.loads((TOP / "eval/fix-lens/harness.fixlens.toml").read_text())
-    assert overlay["mutation"]["source_text_tests"] == [CHECK]
+    assert overlay["mutation"]["source_text_tests"] == [CHECK, "test/filework.test.js"]
 
 
 # --- the rerun tool ---
