@@ -203,6 +203,93 @@ def test_decide_table(sev, ref, proof, conf, expect):
     assert out[expect] == ["F1"]
 
 
+# ---- a finding that names a contradicted acceptance criterion ----
+
+
+def test_the_findings_schema_takes_an_optional_nullable_contradicted_criterion():
+    schema = json.loads((KIT_SRC / "schemas" / "findings.json").read_text())
+    for value in ("AC-054", "AC3", "AC12", None):
+        validate({"findings": [{**FINDING, "contradicts_ac": value}]}, schema)
+    validate({"findings": [FINDING]}, schema)  # an old finding without the field
+    assert "contradicts_ac" not in schema["properties"]["findings"]["items"]["required"]
+    for bad in ("AC-54", "ac3", "AC", "see AC3", "", 54, ["AC1"]):
+        with pytest.raises(HarnessError, match="contradicts_ac"):
+            validate({"findings": [{**FINDING, "contradicts_ac": bad}]}, schema)
+
+
+@pytest.mark.parametrize(
+    ("ac", "ref", "proof", "conf", "expect"),
+    [
+        ("AC-054", "stands", True, 90, "blocking"),
+        ("AC2", "stands", True, 60, "blocking"),
+        ("AC-054", "stands", None, 90, "blocking_unproven"),
+        ("AC-054", "stands", None, 60, "notes"),
+        ("AC-054", "stands", False, 90, "notes"),
+        ("AC-054", "refuted", None, 95, "notes"),
+        (None, "stands", True, 95, "notes"),
+        ("absent", "stands", True, 95, "notes"),
+    ],
+)
+def test_a_medium_finding_that_contradicts_a_criterion_is_decided_like_a_high_one(
+    ac, ref, proof, conf, expect
+):
+    f = {**FINDING, "severity": "medium", "confidence": conf}
+    if ac != "absent":
+        f["contradicts_ac"] = ac
+    out = decide(
+        [f],
+        {"F1": {"verdict": ref}},
+        {"F1": {"proven": proof}},
+        {"review": {"confidence_block": 80}},
+    )
+    assert out[expect] == ["F1"]
+
+
+def test_a_proven_medium_finding_on_a_criterion_blocks_the_card(world):
+    medium = {**FINDING, "severity": "medium", "contradicts_ac": "AC-054"}
+    seen = []
+    r, k, run = runner(world, [medium])
+    r.find = lambda prompt: seen.append(prompt) or json.dumps({"findings": [medium]})
+    assert r.run_once() == "blocked t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["decision"]["blocking"] == ["F1"] and report["proofs"][0]["proven"] is True
+    assert report["findings"][0]["contradicts_ac"] == "AC-054"
+    assert "`contradicts_ac`" in seen[0]
+
+
+@pytest.mark.parametrize("extra", [{}, {"contradicts_ac": None}])
+def test_a_medium_finding_without_a_criterion_is_still_a_note(world, extra):
+    r, k, run = runner(world, [{**FINDING, "severity": "medium", **extra}])
+    assert r.run_once() == "completed t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["decision"]["notes"] == ["F1"] and report["proofs"] == []
+
+
+def test_a_refuted_finding_on_a_criterion_does_not_block(world):
+    medium = {**FINDING, "severity": "medium", "contradicts_ac": "AC1"}
+    r, k, run = runner(world, [medium], claude=fake_claude(verdict="refuted"))
+    assert r.run_once() == "completed t_9"
+    report = json.loads((run / "review.json").read_text())
+    assert report["decision"]["notes"] == ["F1"] and report["proofs"] == []
+
+
+def test_a_finding_on_a_criterion_keeps_the_low_tier_from_skipping_the_refuter():
+    from harness import risk
+
+    medium = {**FINDING, "severity": "medium"}
+    assert risk.skip_refuter("low", [medium]) is True
+    assert risk.skip_refuter("low", [{**medium, "contradicts_ac": "AC-054"}]) is False
+    assert risk.skip_refuter("low", [{**medium, "contradicts_ac": None}]) is True
+
+
+def test_a_finding_on_a_criterion_is_not_the_first_one_over_the_limit():
+    cfg = {"review": {"max_findings": 1}}
+    high = {**FINDING, "id": "F1", "confidence": 99}
+    on_ac = {**FINDING, "id": "F2", "severity": "medium", "contradicts_ac": "AC2"}
+    plain = {**FINDING, "id": "F3", "severity": "medium", "confidence": 99}
+    assert reviewer.over_limit([plain, on_ac, high], cfg) == ["F2", "F3"]
+
+
 def test_proven_finding_blocks_the_card(world):
     r, k, run = runner(world, [FINDING])
     assert r.run_once() == "blocked t_9"

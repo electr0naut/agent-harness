@@ -52,6 +52,13 @@ DEFAULT_LOW_RISK_GLOBS = ["docs/*", "*.md"]
 SERIOUS = ("critical", "high")
 
 
+def serious(f: dict) -> bool:
+    """Critical or high, or a finding of any severity that names an acceptance criterion the code
+    contradicts (`contradicts_ac`): that one is refuted and proved like a serious one, and blocks
+    when it survives."""
+    return f["severity"] in SERIOUS or bool(f.get("contradicts_ac"))
+
+
 def matches(path: str, pattern: str) -> bool:
     if "/" in pattern:
         return fnmatch.fnmatch(path, pattern)
@@ -137,4 +144,4 @@ def enabled(cfg: dict) -> bool:
 
 def skip_refuter(tier: str, kept: list[dict], on: bool = True) -> bool:
     """Only the low tier skips the Claude refuter, and only with nothing serious reported."""
-    return on and tier == "low" and not any(f["severity"] in SERIOUS for f in kept)
+    return on and tier == "low" and not any(serious(f) for f in kept)

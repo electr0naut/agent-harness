@@ -321,8 +321,12 @@ def parse_json_object(text: str) -> dict:
 
 
 def validate(value, schema: dict, path: str = "$") -> None:
-    """Minimal JSON Schema check for the kit's schemas (type, required, enum, range, additionalProperties)."""  # noqa: E501
+    """Minimal JSON Schema check for the kit's schemas (type, required, enum, range, additionalProperties, pattern)."""  # noqa: E501
     t = schema.get("type")
+    if isinstance(t, list):  # a nullable field: ["string", "null"]
+        if value is None and "null" in t:
+            return
+        t = next((k for k in t if k != "null"), None)
     kinds = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool}
     if t in kinds and (
         not isinstance(value, kinds[t]) or (t == "integer" and isinstance(value, bool))
@@ -330,6 +334,8 @@ def validate(value, schema: dict, path: str = "$") -> None:
         raise HarnessError(f"{path}: expected {t}, got {type(value).__name__}")
     if "enum" in schema and value not in schema["enum"]:
         raise HarnessError(f"{path}: {value!r} not in {schema['enum']}")
+    if t == "string" and "pattern" in schema and not re.search(schema["pattern"], value):
+        raise HarnessError(f"{path}: {value!r} does not match {schema['pattern']}")
     if t == "integer":
         if "minimum" in schema and value < schema["minimum"]:
             raise HarnessError(f"{path}: {value} below {schema['minimum']}")
@@ -664,7 +670,12 @@ def over_limit(kept: list[dict], cfg: dict) -> list[str]:
         return []
     if type(limit) is not int or limit < 1:
         raise HarnessError(f"[review] max_findings must be a whole number above 0: {limit!r}")
-    ranked = sorted(kept, key=lambda f: (SEVERITY_ORDER.get(f["severity"], 3), -f["confidence"]))
+
+    def rank(f: dict) -> tuple[int, int]:  # a contradicted criterion ranks as high at least
+        order = SEVERITY_ORDER.get(f["severity"], 3)
+        return (min(order, 1) if f.get("contradicts_ac") else order, -f["confidence"])
+
+    ranked = sorted(kept, key=rank)
     return [f["id"] for f in ranked[limit:]]
 
 
@@ -696,13 +707,15 @@ def excerpt(repo: Path, head: str, file: str, line: int, radius: int = 20) -> st
 
 
 def decide(findings, refutations, proofs, cfg) -> dict:
-    """6.2 step 5. `proofs` maps finding id -> {"proven": bool|None}; None = no test was written."""
+    """6.2 step 5. `proofs` maps finding id -> {"proven": bool|None}; None = no test was written.
+    A finding that names a contradicted acceptance criterion is decided like a high one, whatever
+    its severity (`risk.serious`)."""
     block_conf = int(cfg.get("review", {}).get("confidence_block", 80))
     out = {"blocking": [], "blocking_unproven": [], "notes": []}
     for f in findings:
         ref = refutations.get(f["id"], {}).get("verdict", "unsure")
         proof = proofs.get(f["id"], {}).get("proven")
-        if f["severity"] == "medium":
+        if not risk.serious(f):
             out["notes"].append(f["id"])
         elif proof is True:
             out["blocking"].append(f["id"])
@@ -1064,6 +1077,9 @@ class Runner:
             prompt = (
                 f"Review this diff against the acceptance criteria.\n\n{criteria}\n\n"
                 f"Diff{part}:\n{chunk}{note}\n\n"
+                "When a finding means the code contradicts a numbered acceptance criterion, a "
+                "ticket criterion such as AC3 or a PRD criterion such as AC-054 named above, put "
+                "that id in `contradicts_ac`; otherwise set it to null.\n\n"
                 f"Output ONLY one JSON object that matches this schema:\n{json.dumps(find_schema)}"
             )
             tag = f"c{i}-" if n_chunks > 1 else ""
@@ -1092,7 +1108,7 @@ class Runner:
                 skipped.append(f["id"])  # degrade: no more paid calls for this finding
         for f in kept:
             r = refutations.get(f["id"])
-            if r and f["severity"] in ("critical", "high") and r["verdict"] != "refuted":
+            if r and risk.serious(f) and r["verdict"] != "refuted":
                 try:
                     proofs[f["id"]] = self.prove(f)
                 except BudgetError:
@@ -1101,7 +1117,7 @@ class Runner:
         decision = decide(kept_ok, refutations, proofs, self.cfg)
         by_id = {f["id"]: f for f in kept}
         for fid in skipped:  # budget degradation never approves a serious finding unreviewed
-            if by_id[fid]["severity"] in ("critical", "high"):
+            if risk.serious(by_id[fid]):
                 decision["blocking_unproven"].append(fid)
             else:
                 decision["notes"].append(fid)

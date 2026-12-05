@@ -13,7 +13,8 @@
           "line": {"type": "integer"},
           "claim": {"type": "string"},
           "failure": {"type": "string"},
-          "test_idea": {"type": "string"}
+          "test_idea": {"type": "string"},
+          "contradicts_ac": {"type": ["string", "null"], "pattern": "^(AC-[0-9]{3,}|AC[0-9]+)$"}
         },
         "required": ["id", "severity", "confidence", "file", "line", "claim", "failure", "test_idea"],
         "additionalProperties": false
