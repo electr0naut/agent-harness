@@ -439,9 +439,14 @@ def test_a_limit_between_two_faults_does_not_give_a_second_retry(world):
     assert rig.run() == "failed t_9"
 
 
-def test_an_error_that_is_not_claudes_blocks_at_once_as_before(world):
-    rig = Rig(world, HarnessError("something else"))
-    assert rig.run() == "failed t_9" and rig.waits() == {}
+def test_an_error_that_is_not_claudes_blocks_at_once_after_its_one_retry(world):
+    rig = Rig(world, HarnessError("something else"), HarnessError("again"))
+    assert rig.run() == "failed t_9" and rig.waits() == {} and rig.claude.calls == 2
+
+
+def test_an_error_that_is_not_claudes_and_clears_on_its_retry_goes_through(world):
+    rig = Rig(world, HarnessError("something else"))  # the step's own retry, without a wait
+    assert rig.run() == "completed t_9" and rig.waits() == {} and rig.claude.calls == 2
 
 
 @pytest.mark.parametrize("status", ["blocked", "done", "archived"])

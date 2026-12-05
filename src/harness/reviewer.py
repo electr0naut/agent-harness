@@ -24,6 +24,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 from . import (
     HarnessError,
@@ -57,6 +58,7 @@ CODE_ROOT = (
 Kanban = Callable[[list[str]], str]
 Find = Callable[[str], str]
 Claude = Callable[[str, dict, Path | None, list[str] | None], tuple[dict, float]]
+T = TypeVar("T")
 
 
 class RunFileError(HarnessError):
@@ -65,6 +67,24 @@ class RunFileError(HarnessError):
 
 class BudgetError(HarnessError):
     """The next paid call would push the card over its spending cap."""
+
+
+# A reviewer step that fails with one of these (the finder's process errored or timed out, a
+# model's output does not validate) is run once more at once (`Runner.retry_once`). A limit, the
+# budget and an untrusted input are not failures of the step and are never retried here. A
+# `claude -p` fault already has its own retry, the whole review after five minutes (D27), and the
+# second model its own re-ask and call limit (D27 part 2): those keep their policy.
+STEP_FAILURES = (HarnessError, OSError, ValueError, KeyError, subprocess.SubprocessError)
+NOT_RETRIED = (
+    claude_wait.ClaudeLimit,
+    claude_wait.ClaudeFault,
+    fallback.FallbackFault,
+    BudgetError,
+    RunFileError,
+    specs.SpecInputError,
+    copies.CopyError,
+    fixloop.StillBroken,
+)
 
 
 # ---------- small helpers ----------
@@ -755,6 +775,34 @@ class Runner:
         self.repo, self.default_repo, self.kit = repo, repo, kit
         self.code_root = code_root or CODE_ROOT  # schemas and overlays: never from the work folder
         self.cost = 0.0
+        self.retries: list[dict] = []  # this review run's retried steps (`retry_once`)
+
+    def retry_once(self, step: str, call: Callable[..., T], *args) -> T:
+        """Run one reviewer step; when it fails, run it once more before the failure counts. One
+        retry per step per review run, never a loop: a second failure of the same step is final.
+        Each retry is recorded in `self.retries`, which the review report carries."""
+        try:
+            return call(*args)
+        except NOT_RETRIED:
+            raise
+        except STEP_FAILURES as exc:
+            if self.second_since is not None or any(r["step"] == step for r in self.retries):
+                raise
+            entry = {"step": step, "error": " ".join(str(exc).split())[:300]}
+            self.retries.append(entry)
+            print(f"reviewer step {step} failed, retrying once: {entry['error']}", file=sys.stderr)
+        try:
+            out = call(*args)
+        except Exception as again:
+            entry.update(outcome="failed", retry_error=" ".join(str(again).split())[:300])
+            raise
+        entry["outcome"] = "succeeded"
+        return out
+
+    def retry_note(self) -> str:
+        """For a block message: the steps that failed again after their retry."""
+        failed = [r for r in self.retries if r.get("outcome") == "failed"]
+        return "".join(f" (step {r['step']} failed twice; first: {r['error']})" for r in failed)
 
     # --- claude steps ---
     def _claude(
@@ -877,7 +925,7 @@ class Runner:
                     f"{prompt}\n\nYour previous reply was rejected: {error}. Reply with only the "
                     "JSON object with the findings, no schema, no prose."
                 )
-            raw = self.find(ask)
+            raw = self.retry_once("find", self.find, ask)
             (run_dir / f"find-raw-{tag}{n}.txt").write_text(raw)
             error = "no JSON object in the reply"
             for obj in parse_json_objects(raw):
@@ -1039,6 +1087,7 @@ class Runner:
         )
 
     def review(self, key: str, run_dir: Path) -> dict:
+        self.retries = []
         self.repo, self.head, base = read_run_files(
             run_dir, key, self.kit, self.default_repo, tuple(repos.registry(self.base_cfg))
         )
@@ -1086,7 +1135,9 @@ class Runner:
             merged += self.find_findings(prompt, find_schema, run_dir, tag)["findings"]
         spec_dropped: list[dict] = []
         if spec_on:
-            spec_found, spec_dropped = self.spec_pass(ticket_text, spec_docs, plan)
+            spec_found, spec_dropped = self.retry_once(
+                "spec", self.spec_pass, ticket_text, spec_docs, plan
+            )
             merged += spec_found
         for n, f in enumerate(merged, 1):  # ids are per reply: renumber across the chunks
             f["id"] = f"F{n}"
@@ -1103,14 +1154,14 @@ class Runner:
                 skipped.append(f["id"])
                 continue
             try:
-                refutations[f["id"]] = self.refute(f, criteria)
+                refutations[f["id"]] = self.retry_once("refute", self.refute, f, criteria)
             except BudgetError:
                 skipped.append(f["id"])  # degrade: no more paid calls for this finding
         for f in kept:
             r = refutations.get(f["id"])
             if r and risk.serious(f) and r["verdict"] != "refuted":
                 try:
-                    proofs[f["id"]] = self.prove(f)
+                    proofs[f["id"]] = self.retry_once("prove", self.prove, f)
                 except BudgetError:
                     proofs[f["id"]] = {"finding_id": f["id"], "proven": None, "note": "budget"}
         kept_ok = [f for f in kept if f["id"] not in skipped]
@@ -1140,6 +1191,7 @@ class Runner:
                 "dropped": spec_dropped,
             },
             "cost_usd": round(self.cost, 4),
+            "retries": self.retries,
         }
         if self.second_since is not None:  # D27 part 2: said wherever the review is shown
             report["reviewer"] = {
@@ -1431,12 +1483,18 @@ class Runner:
             if step is not None:
                 return self._park(cid, key, step)
             self._forget_wait(cid)
-            self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
+            self.kanban(
+                ["block", cid, "--kind", "transient",
+                 f"reviewer runner failed: {exc}{self.retry_note()}"]
+            )  # fmt: skip
             return f"failed {cid}"
         except (HarnessError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
             stop.set()
             self._forget_wait(cid)
-            self.kanban(["block", cid, "--kind", "transient", f"reviewer runner failed: {exc}"])
+            self.kanban(
+                ["block", cid, "--kind", "transient",
+                 f"reviewer runner failed: {exc}{self.retry_note()}"]
+            )  # fmt: skip
             return f"failed {cid}"
         stop.set()
         self._forget_wait(cid)
@@ -1453,6 +1511,8 @@ class Runner:
         ) + fallback.said(report)
         if report["skipped_limit"]:
             summary += f"; {len(report['skipped_limit'])} beyond the findings limit, not reviewed"
+        if report["retries"]:
+            summary += f"; retried once: {', '.join(r['step'] for r in report['retries'])}"
         if "reviewer" in report:
             self.events.append(f"{key}:{fallback.said(report)}")
         if (

@@ -1091,3 +1091,102 @@ def test_a_medium_finding_beyond_the_limit_is_a_note(world):
     report = json.loads((run / "review.json").read_text())
     assert report["skipped_limit"] == ["F2"] and "F2" in report["decision"]["notes"]
     assert "1 beyond the findings limit" in k.calls[-1][k.calls[-1].index("--summary") + 1]
+
+
+# ---- a failed reviewer step is retried once, at once ----
+
+
+def flaky_claude(*failures, **kw):
+    """fake_claude whose first calls fail as listed (an exception, or a reply that does not
+    validate), then answer; counts the calls per step."""
+    inner, queue, calls = fake_claude(**kw), list(failures), {"refute": 0, "prove": 0}
+
+    def call(prompt, schema, cwd, tools, **extra):
+        step = "refute" if "refutations" in schema["properties"] else "prove"
+        calls[step] += 1
+        if queue and queue[0][0] == step:
+            _, failure = queue.pop(0)
+            if isinstance(failure, BaseException):
+                raise failure
+            return failure, 0.01
+        return inner(prompt, schema, cwd, tools)
+
+    call.calls = calls
+    return call
+
+
+def test_a_refute_that_fails_once_is_retried_and_the_review_goes_on(world):
+    claude = flaky_claude(("refute", HarnessError("claude -p exited 1")))
+    r, k, run = runner(world, [FINDING], claude=claude)
+    assert r.run_once() == "blocked t_9"  # the proven finding blocks, as without the failure
+    assert claude.calls == {"refute": 2, "prove": 1}
+    report = json.loads((run / "review.json").read_text())
+    assert report["decision"]["blocking"] == ["F1"]
+    assert report["retries"] == [
+        {"step": "refute", "error": "claude -p exited 1", "outcome": "succeeded"}
+    ]
+    assert "retried once: refute" in k.calls[-1][-1]
+
+
+def test_a_reply_that_does_not_validate_is_retried_once(world):
+    claude = flaky_claude(("prove", {"finding_id": "F1"}))  # no test_id: not the proof schema
+    r, k, run = runner(world, [FINDING], claude=claude)
+    assert r.run_once() == "blocked t_9"
+    assert claude.calls == {"refute": 1, "prove": 2}
+    (retry,) = json.loads((run / "review.json").read_text())["retries"]
+    assert retry["step"] == "prove" and "missing" in retry["error"]
+
+
+def test_a_step_that_fails_twice_fails_the_stage_and_says_so(world):
+    claude = flaky_claude(("refute", HarnessError("first")), ("refute", HarnessError("second")))
+    r, k, run = runner(world, [FINDING], claude=claude)
+    assert r.run_once() == "failed t_9"
+    assert claude.calls == {"refute": 2, "prove": 0}  # one retry, no loop
+    assert k.calls[-1][:4] == ["block", "t_9", "--kind", "transient"]
+    assert "second" in k.calls[-1][-1] and "refute failed twice; first: first" in k.calls[-1][-1]
+
+
+def test_a_step_is_retried_once_per_review_run_not_once_per_call(world):
+    two = [FINDING, {**FINDING, "id": "F2", "line": 4}]
+    claude = flaky_claude(("refute", HarnessError("a")), ("refute", HarnessError("b")))
+    claude2 = flaky_claude(
+        ("refute", HarnessError("a")), ("refute", {"refutations": []}),
+        ("refute", HarnessError("c")),
+    )  # fmt: skip
+    r, k, _ = runner(world, two, claude=claude)
+    assert r.run_once() == "failed t_9" and claude.calls["refute"] == 2
+    kit, repo, run, cfg = world
+    (kit / "work" / "reviewer-attempts.json").unlink()  # a second card run, from the start
+    r2, k2, _ = runner(world, two, claude=claude2)
+    assert r2.run_once() == "failed t_9"
+    assert claude2.calls["refute"] == 3  # F1 twice (its retry), F2 once: the step had its retry
+
+
+def test_the_finders_process_failing_once_is_retried(world):
+    calls = []
+
+    def find(prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired("hermes", 900)
+        return json.dumps({"findings": []})
+
+    r, k, run = runner(world, [])
+    r.find = find
+    assert r.run_once() == "completed t_9" and len(calls) == 2
+    (retry,) = json.loads((run / "review.json").read_text())["retries"]
+    assert retry["step"] == "find" and retry["outcome"] == "succeeded"
+
+
+def test_a_limit_or_the_budget_is_not_retried(world):
+    from harness.claude_wait import ClaudeLimit
+
+    claude = flaky_claude(("refute", ClaudeLimit("usage limit")))
+    r, k, _ = runner(world, [FINDING], claude=claude)
+    r.run_once()
+    assert claude.calls["refute"] == 1 and r.retries == []
+    claude = flaky_claude(("refute", reviewer.BudgetError("over")))
+    r, _, _ = runner(world, [FINDING], claude=claude)
+    with pytest.raises(reviewer.BudgetError):
+        r.retry_once("refute", claude, "p", {"properties": {"refutations": {}}}, None, None)
+    assert claude.calls["refute"] == 1 and r.retries == []
