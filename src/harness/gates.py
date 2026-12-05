@@ -315,7 +315,7 @@ def run_gates(
         typecheck = _step(commands.get("typecheck", ""), head_wt, timeout_s)
         p2p_cmd = commands.get("test_affected") or commands["test_full"]
         pass_to_pass = _step(p2p_cmd, head_wt, timeout_s)
-        mutation_field = mutation.gate_field(  # report-only: never changes `passed`
+        mutation_field = mutation.gate_field(  # only a run that errored twice changes `passed`
             cfg, head_wt, changed_line_map(repo, base, head), implement, test_globs, is_test_file
         )
 
@@ -349,6 +349,7 @@ def run_gates(
         and not fails_on_head
         and not missing_acs
         and pass_to_pass["passed"]
+        and not mutation_field.get("failed")
     )
     return {
         "base": base,

@@ -381,7 +381,8 @@ def test_the_whole_engine_output_is_kept_in_the_run_folder(tmp_path, report):
     field, _ = stryker(wt, {"src/a.js": {1}}, [], output=text, report=report)
     kept = mutation.keep_output(field, run_dir)
     assert kept["log"] == "mutation-output.log" and mutation.OUTPUT not in kept
-    assert (run_dir / "mutation-output.log").read_text() == text
+    retried = f"{text}\n--- retry with 3 worker(s) ---\n{text}"  # no report: retried once
+    assert (run_dir / "mutation-output.log").read_text() == (text if report else retried)
 
 
 def test_keeping_the_output_replaces_a_planted_link(tmp_path):

@@ -186,6 +186,7 @@ class World:
 def test_without_the_list_the_reduced_fxl9_case_fails_as_it_did(tmp_path):
     field = World(tmp_path, listed=()).field()
     assert "stryker wrote no report (exit 1)" in field["error"]
+    assert "errored twice" in field["error"] and field["failed"] is True  # retried, then failed
     assert "new Function" in field[mutation.OUTPUT]
     assert "initial test run" in field[mutation.OUTPUT]
 

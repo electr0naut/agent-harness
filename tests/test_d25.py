@@ -395,9 +395,7 @@ def test_a_rerun_decision_is_refused_while_a_card_runs_and_not_retried(tmp_path,
 def test_a_rerun_that_errors_is_applied_and_says_so(tmp_path, monkeypatch):
     _, p = mutation_decision(tmp_path, monkeypatch, listed=())
     (line,) = p.run()
-    assert (
-        line.startswith("applied") and "the mutation run errored: stryker wrote no report" in line
-    )
+    assert line.startswith("applied") and "the mutation run errored: stryker errored twice" in line
 
 
 def test_the_new_actions_take_no_other_fields():

@@ -221,7 +221,7 @@ def markdown(state: dict, events: list[str], now: str) -> str:
             out.append(f"  - **{t['claude_wait']}**")
         if t.get("mutation_error"):
             text = t["mutation_error"].replace("`", "'")
-            out.append(f"  - **mutation run errored** (report-only, no result): {text}")
+            out.append(f"  - **mutation run errored** (no result): {text}")
     out += ["" if state["tickets"] else "- none loaded", "## Blocks"]
     out += [
         f"- {b['card']} (`{b['id']}`), head `{b['head']}`: {' '.join(b['reason'].split())}"

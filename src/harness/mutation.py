@@ -1,4 +1,4 @@
-"""D3: mutation testing on the changed lines, as a gate field that reports and never blocks.
+"""D3: mutation testing on the changed lines, as a gate field that reports and blocks only an error.
 
 For Python the engine is mutmut: it mutates the changed source files, runs the tests per mutant, and
 the survivors are then filtered to the lines the diff changed. Each survivor is attributed to the
@@ -6,7 +6,9 @@ acceptance criteria whose tests *cover* it (mutmut's `tests-for-mutant`), so the
 tests execute this line and still pass when it is mutated". A survivor no test covers is reported
 separately. The whole run has a time cap; a partial run is marked `incomplete`.
 
-The gate field never changes `passed`: it is report-only until the reviewer decides otherwise.
+The counts never change `passed`: they are report-only until the reviewer decides otherwise. A run
+that errors (no result at all) is retried once with half the workers; if the retry errors too, the
+field is `failed` and the gates fail (`gate_field`).
 """
 
 from __future__ import annotations
@@ -29,6 +31,9 @@ from pathlib import Path
 from . import HarnessError
 
 Run = Callable[[str, Path, int], tuple[int, str]]
+# An engine's result carries this key when the run errored and gave no mutation result at all;
+# `gate_field` takes it out and retries once
+ERRORED = "_errored"
 STATUS = re.compile(r"^\s+(\S+): (.+?)\s*$")
 
 
@@ -119,15 +124,20 @@ def run_python(
     run: Run,
     test_globs: list[str],
     is_test: Callable[[str, list[str]], bool],
+    workers: int | None = None,
 ) -> dict:
+    """`workers`, when given, replaces `[mutation] max_children` (the retry of an errored run)."""
     m = cfg.get("mutation", {})
     cmd = m.get("cmd")
     if not cmd:
         raise HarnessError("mutation.cmd is not set")
     cap = int(m.get("time_cap_s", 300))
-    workers = m.get("max_children")
-    if workers is not None and (type(workers) is not int or workers < 1):
-        raise HarnessError(f"[mutation] max_children must be a whole number above 0: {workers!r}")
+    configured = m.get("max_children")
+    if configured is not None and (type(configured) is not int or configured < 1):
+        raise HarnessError(
+            f"[mutation] max_children must be a whole number above 0: {configured!r}"
+        )
+    workers = configured if workers is None else workers
     # mutmut starts one worker per CPU core. When every test session starts its own database, that
     # many at once miss mutmut's time limit and the mutants count as timeouts, not as measured
     go = f"{cmd} run" if workers is None else f"{cmd} run --max-children {workers}"
@@ -169,7 +179,8 @@ def run_python(
         _, listing = run(f"{cmd} results --all true", wt, 60)
         status = parse_results(listing)
         if not status:
-            return {"ran": True, "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}
+            return {"ran": True, ERRORED: True,
+                    "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}  # fmt: skip
         unchecked = sum(1 for v in status.values() if v == "not checked")
         if unchecked < len(status):
             break
@@ -180,7 +191,7 @@ def run_python(
             tail = " ".join(out.strip().splitlines()[-3:])[:300]
             error = f"mutmut checked no mutant ({unchecked} not checked): {tail}"
             return {"ran": True, "engine": "mutmut", "blocking": False, "incomplete": incomplete,
-                    "error": error}  # fmt: skip
+                    ERRORED: True, "error": error}  # fmt: skip
         aside += failed
     left_out = {"source_text_tests_left_out": aside} if aside else {}
     by_ac = ac_for_tests(implement)
@@ -318,6 +329,7 @@ def set_aside(wt: Path, names: list[str]) -> Iterator[None]:
 # only the tests that loaded it, even when others would kill it. So with this on, a static mutant
 # that "survived" has not been measured (D23). Off would run every test per static mutant: untimed.
 IGNORE_STATIC = True
+STRYKER_CONCURRENCY = 6  # Stryker's `concurrency`; the retry of an errored run uses half
 
 
 def summary(counts: dict) -> str:
@@ -337,8 +349,10 @@ def run_stryker(
     run: Run,
     test_globs: list[str],
     is_test: Callable[[str, list[str]], bool],
+    workers: int | None = None,
 ) -> dict:
-    """Stryker with the Vitest runner, `mutate` limited to the changed line ranges."""
+    """Stryker with the Vitest runner, `mutate` limited to the changed line ranges. `workers`, when
+    given, replaces the concurrency (the retry of an errored run)."""
     m = cfg.get("mutation", {})
     cmd = m.get("js_cmd")
     if not cmd:
@@ -364,7 +378,7 @@ def run_stryker(
                 "jsonReporter": {"fileName": report},
                 "coverageAnalysis": "perTest",
                 "timeoutMS": int(m.get("mutant_timeout_ms", 20000)),
-                "concurrency": 6,
+                "concurrency": STRYKER_CONCURRENCY if workers is None else workers,
                 # must stay off: when on, Stryker adds `// @ts-nocheck` to every copied JS file,
                 # so a test that compares committed bytes fails the unmutated run (FXL-8)
                 "disableTypeChecks": False,
@@ -384,7 +398,7 @@ def run_stryker(
             return {"ran": True, "engine": "stryker", "incomplete": True, "blocking": False,
                     OUTPUT: out, **left_out,
                     "error": f"stryker hit the {cap}s cap before it wrote a report"}  # fmt: skip
-        return {"ran": True, OUTPUT: out, **left_out,
+        return {"ran": True, OUTPUT: out, **left_out, ERRORED: True,
                 "error": f"stryker wrote no report (exit {code}): {out[-300:]}"}  # fmt: skip
     by_ac = ac_for_tests(implement)
     ac_of: dict[tuple[str, str], list[str]] = {}
@@ -452,6 +466,16 @@ def run_stryker(
     }  # fmt: skip
 
 
+def configured_workers(cfg: dict) -> int:
+    """The workers a first run uses: Stryker's concurrency, or mutmut's `max_children` (one per CPU
+    core when it is not set)."""
+    m = cfg.get("mutation", {})
+    if m.get("engine", "mutmut") == "stryker":
+        return STRYKER_CONCURRENCY
+    n = m.get("max_children")
+    return n if type(n) is int and n >= 1 else (os.cpu_count() or 1)
+
+
 def gate_field(
     cfg: dict,
     wt: Path,
@@ -461,17 +485,43 @@ def gate_field(
     is_test: Callable[[str, list[str]], bool],
     run: Run = run_full,
 ) -> dict:
-    """The `mutation` field of the gates report. Never raises, never blocks."""
+    """The `mutation` field of the gates report. Never raises. A run that errored is retried once
+    with half the workers; when the retry errors too, the field is `failed` and fails the gates."""
     m = cfg.get("mutation", {})
     if not m.get("enabled", False):
         return {"ran": False, "skipped": "mutation testing is off ([mutation] enabled = false)"}
+    name = m.get("engine", "mutmut")
     try:
-        engine = {"mutmut": run_python, "stryker": run_stryker}.get(m.get("engine", "mutmut"))
+        engine = {"mutmut": run_python, "stryker": run_stryker}.get(name)
         if engine is None:
             raise HarnessError(f"unknown mutation engine {m.get('engine')!r}")
-        return engine(cfg, wt, changed, implement, run, test_globs, is_test)
+        first = engine(cfg, wt, changed, implement, run, test_globs, is_test)
     except (HarnessError, OSError, ValueError) as exc:
         return {"ran": False, "error": str(exc)[:300], "blocking": False}
+    if not first.pop(ERRORED, False):
+        return first
+    workers = max(1, configured_workers(cfg) // 2)
+    retried = {"workers": workers, "first_error": first["error"]}
+    try:
+        again = engine(cfg, wt, changed, implement, run, test_globs, is_test, workers=workers)
+    except (HarnessError, OSError, ValueError) as exc:
+        again = {"ran": True, ERRORED: True, "error": str(exc)[:300]}
+    if OUTPUT in first or OUTPUT in again:
+        again[OUTPUT] = (
+            f"{first.get(OUTPUT, '')}\n--- retry with {workers} worker(s) ---\n"
+            f"{again.get(OUTPUT, '')}"
+        )
+    if not again.pop(ERRORED, False):
+        if "summary" in again:
+            again["summary"] += f"; retried once with {workers} worker(s) after an errored run"
+        return {**again, "retried": retried}
+    return {
+        **again, "engine": name, "retried": retried, "failed": True, "blocking": True,
+        "error": (
+            f"{name} errored twice, the retry with {workers} worker(s) as well. "
+            f"First: {first['error']} | Retry: {again['error']}"
+        ),
+    }  # fmt: skip
 
 
 def main(argv: list[str] | None = None) -> int:

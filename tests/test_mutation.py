@@ -711,3 +711,145 @@ def test_a_worker_count_that_is_not_a_whole_number_above_zero_is_refused(pkg, va
     cfg = {**CFG, "mutation": {**CFG["mutation"], "max_children": value}}
     with pytest.raises(HarnessError, match="max_children"):
         run(pkg, fake_for(pkg), cfg=cfg)
+
+
+# ---- an errored run is retried once, with half the workers, then fails the gate ----
+
+
+class Flaky(FakeMutmut):
+    """mutmut that gives no results on the first `results` call and RESULTS after (when `heals`)."""
+
+    def __init__(self, heals, **kw):
+        super().__init__(**kw)
+        self.heals, self.runs = heals, 0
+
+    def __call__(self, command, cwd, timeout):
+        if " run" in command:
+            self.runs += 1
+            self.calls.append(command)
+            return 1, f"crash number {self.runs}"
+        if "results" in command and not (self.heals and self.runs > 1):
+            return 0, ""
+        return super().__call__(command, cwd, timeout)
+
+
+def flaky(heals, max_children=4):
+    f = Flaky(heals)
+    f.shows, f.tests = fake_for(None).shows, fake_for(None).tests
+    cfg = {"mutation": {**CFG["mutation"], "max_children": max_children}}
+    return f, cfg
+
+
+def test_an_errored_mutmut_run_is_retried_with_half_the_workers_and_its_result_used(pkg):
+    fake, cfg = flaky(heals=True)
+    rep = gate_field(cfg, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
+    runs = [c for c in fake.calls if " run" in c]
+    assert runs == ["mutmut run --max-children 4", "mutmut run --max-children 2"]
+    assert rep.get("error") is None and rep["killed"] == 1 and rep["blocking"] is False
+    assert "failed" not in rep and mutation.ERRORED not in rep
+    assert rep["retried"]["workers"] == 2 and "crash number 1" in rep["retried"]["first_error"]
+    assert "retried once with 2 worker(s)" in rep["summary"]
+
+
+def test_a_mutmut_run_that_errors_twice_fails_with_both_errors(pkg):
+    fake, cfg = flaky(heals=False, max_children=1)
+    rep = gate_field(cfg, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
+    assert [c for c in fake.calls if " run" in c] == ["mutmut run --max-children 1"] * 2  # min 1
+    assert rep["failed"] is True and rep["blocking"] is True and mutation.ERRORED not in rep
+    assert "errored twice" in rep["error"]
+    assert "crash number 1" in rep["error"] and "crash number 2" in rep["error"]
+
+
+def test_without_max_children_the_retry_takes_half_the_cores(pkg, monkeypatch):
+    monkeypatch.setattr(mutation.os, "cpu_count", lambda: 8)
+    fake = Flaky(heals=False)
+    rep = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
+    assert fake.calls[0] == "mutmut run" and rep["retried"]["workers"] == 4
+
+
+def test_a_mutmut_time_cap_with_results_is_not_retried(pkg):
+    fake = fake_for(pkg)
+    fake.run_code = 124
+    rep = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
+    assert [c for c in fake.calls if c.endswith(" run")] == ["mutmut run"]
+    assert rep["incomplete"] is True and "retried" not in rep and "failed" not in rep
+
+
+def test_a_config_error_is_not_retried_and_does_not_fail(pkg):
+    calls = []
+    boom = lambda *a: calls.append(a) or (_ for _ in ()).throw(OSError("no mutmut"))  # noqa: E731
+    out = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=boom)
+    assert len(calls) == 1 and out["ran"] is False and "failed" not in out
+
+
+def js_sequence(*writes):
+    """Stryker that writes a report or not, run by run; records each run's concurrency."""
+    seen = []
+
+    def run(command, cwd, timeout):
+        seen.append(__import__("json").loads((Path(cwd) / "stryker.config.json").read_text()))
+        write, code = writes[len(seen) - 1]
+        if write:
+            out = Path(cwd) / "reports" / "mutation"
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "mutation.json").write_text(__import__("json").dumps(STRYKER_REPORT))
+        return code, f"stryker output {len(seen)}"
+
+    return run, seen
+
+
+def js_field(tmp_path, fake):
+    return gate_field(
+        {"mutation": {**JS_CFG["mutation"]}}, tmp_path, JS_CHANGED, JS_IMPL, ["test/*"],
+        is_test_file, run=fake,
+    )  # fmt: skip
+
+
+def test_an_errored_stryker_run_is_retried_with_half_the_concurrency(tmp_path):
+    fake, seen = js_sequence((False, 1), (True, 0))
+    rep = js_field(tmp_path, fake)
+    assert [c["concurrency"] for c in seen] == [6, 3]
+    assert rep.get("error") is None and rep["killed"] == 1 and "failed" not in rep
+    assert rep["retried"] == {
+        "workers": 3,
+        "first_error": "stryker wrote no report (exit 1): stryker output 1",
+    }
+    assert "retried once with 3 worker(s)" in rep["summary"]
+    assert "stryker output 1" in rep[mutation.OUTPUT] and "stryker output 2" in rep[mutation.OUTPUT]
+
+
+def test_a_stryker_run_that_errors_twice_fails_with_both_tails(tmp_path):
+    fake, seen = js_sequence((False, 1), (False, 2))
+    rep = js_field(tmp_path, fake)
+    assert len(seen) == 2 and rep["failed"] is True and rep["blocking"] is True
+    assert rep["error"].startswith("stryker errored twice")
+    assert "(exit 1): stryker output 1" in rep["error"]
+    assert "(exit 2): stryker output 2" in rep["error"]
+
+
+def test_a_stryker_time_cap_keeps_its_report_only_incomplete_result(tmp_path):
+    fake, seen = js_sequence((False, 124))
+    rep = js_field(tmp_path, fake)
+    assert len(seen) == 1 and rep["incomplete"] is True and rep["blocking"] is False
+    assert "cap" in rep["error"] and "failed" not in rep and "retried" not in rep
+
+
+def test_a_mutation_run_that_errored_twice_fails_the_gates(calc_repo, monkeypatch):
+    r, base = calc_repo
+    head = commit(r, {"pkg/calc.py": CALC, "tests/test_calc.py": STRONG}, "head")
+    calls = []
+
+    def errors(*a, **k):
+        calls.append(k.get("workers"))
+        return {"ran": True, mutation.ERRORED: True, "error": f"mutmut crashed {len(calls)}"}
+
+    monkeypatch.setattr(mutation, "run_python", errors)
+    impl = {
+        "ac_tests": [{"ac": "AC1", "test_ids": ["tests/test_calc.py::test_inside"]}],
+        "extra_tests": [],
+    }
+    rep = _run_gates(gates_cfg(), r, base, head, impl, ["AC1"])
+    assert len(calls) == 2 and calls[0] is None and calls[1] >= 1
+    assert rep["mutation"]["failed"] is True and rep["passed"] is False
+    assert "mutmut crashed 1" in rep["mutation"]["error"]
+    assert "mutmut crashed 2" in rep["mutation"]["error"]

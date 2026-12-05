@@ -39,7 +39,8 @@ test_globs = ["tests/*"]
 max_per_ac = 3
 
 [mutation]
-# D3: mutation testing on the changed lines, a report-only gate field (it never changes `passed`).
+# D3: mutation testing on the changed lines, a report-only gate field. A run that errors is retried
+# once with half the workers; a second error fails the gates.
 # The gates run it inside the container with the mutmut installed in `.venv-mutation`.
 enabled = true
 # "mutmut" (Python) or "stryker" (JavaScript with Vitest); `js_cmd` runs from the worktree root.
