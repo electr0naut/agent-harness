@@ -367,14 +367,62 @@ def test_base_that_is_not_the_trusted_main_fails_closed(repo, cfg, tmp_path):
     args = (cfg, r, base, "harness/PRC-5", impl(("AC1", ["tests/test_new.py::test_new"])))
     with pytest.raises(HarnessError, match="is missing"):  # deleting the copy fails, not skips
         run_gates(*args)
-    (work / "trusted-main.txt").write_text("a" * 40 + "\n")
+    copy = work / "trusted-main" / f"{r.name}.txt"
+    copy.parent.mkdir()
+    copy.write_text("a" * 40 + "\n")
     with pytest.raises(HarnessError, match="outside the reviewer runner"):
         run_gates(*args)
-    (work / "trusted-main.txt").write_text(base + "\n")
+    copy.write_text(base + "\n")
     assert "passed" in run_gates(*args)
     del cfg["project"]
     with pytest.raises(HarnessError, match="work_dir"):
         run_gates(*args)
+
+
+def two_repos_one_work_dir(tmp_path):
+    """recon-desk and fix-lens, loaded by the host into one work folder (as on the host)."""
+    from harness import trusted
+
+    work, root, out = tmp_path / "work", tmp_path / "trusted", {}
+    for name in ("recon-desk", "fix-lens"):
+        r = tmp_path / name
+        r.mkdir()
+        git(r, "init", "-q", "-b", "main")
+        out[name] = (r, commit(r, {f"{name}.txt": "1\n"}, "base"))
+        trusted.init_or_sync(r, work, root)
+    cfg = {"project": {"work_dir": str(work)}, "gates": {"require_trusted_main": True}}
+    return cfg, work, root, out
+
+
+def test_approving_one_repository_leaves_anothers_trusted_main_copy_alone(tmp_path):
+    from harness import trusted
+    from harness.gates import check_trusted_main
+
+    cfg, work, root, repos = two_repos_one_work_dir(tmp_path)
+    (rd, rd_base), (fl, fl_base) = repos["recon-desk"], repos["fix-lens"]
+    git(fl, "checkout", "-q", "-b", "harness/FXL-70")
+    fl_new = commit(fl, {"b.txt": "2\n"}, "FXL-70")
+    trusted.approve(fl, work, "FXL-70", fl_base, root)
+    trusted.init_or_sync(fl, work, root)  # and fix-lens loaded again
+    check_trusted_main(cfg, rd_base, rd)  # recon-desk's early check still reads its own main
+    check_trusted_main(cfg, fl_new, fl)
+    assert (work / "trusted-main" / "recon-desk.txt").read_text().strip() == rd_base
+    assert (work / "trusted-main" / "fix-lens.txt").read_text().strip() == fl_new
+
+
+def test_a_base_that_is_not_its_own_repositorys_trusted_main_still_fails(tmp_path):
+    from harness.gates import check_trusted_main
+
+    cfg, work, _, repos = two_repos_one_work_dir(tmp_path)
+    (rd, rd_base), (fl, fl_base) = repos["recon-desk"], repos["fix-lens"]
+    with pytest.raises(HarnessError, match="outside the reviewer runner"):
+        check_trusted_main(cfg, fl_base, rd)  # another repository's main is not this one's
+    with pytest.raises(HarnessError, match="outside the reviewer runner"):
+        check_trusted_main(cfg, "a" * 40, rd)
+    (work / "trusted-main" / "recon-desk.txt").unlink()
+    with pytest.raises(HarnessError, match="is missing"):  # still fails closed
+        check_trusted_main(cfg, rd_base, rd)
+    check_trusted_main(cfg, fl_base, fl)  # the other repository's copy is untouched
 
 
 def test_sha_head_with_its_own_branch_name_is_accepted(repo, cfg):

@@ -13,10 +13,9 @@ import subprocess
 from pathlib import Path
 
 from . import HarnessError, keys
-from .gates import GIT_SAFE
+from .gates import GIT_SAFE, trusted_main_copy
 
 TRUSTED_ROOT = Path.home() / ".local" / "state" / "agent-harness" / "trusted"
-COPY_NAME = "trusted-main.txt"  # a hint for the gates (the container can write it)
 _BRANCH = keys.BRANCH_RE
 
 
@@ -68,9 +67,12 @@ def has_commit(trusted: Path, sha: str) -> bool:
     return _git(trusted, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
 
 
-def write_copy(work_dir: Path, sha: str) -> None:
-    work_dir.mkdir(parents=True, exist_ok=True)
-    (work_dir / COPY_NAME).write_text(sha + "\n")
+def write_copy(work_dir: Path, repo_name: str, sha: str) -> None:
+    """The gates' hint of `repo_name`'s trusted main (the container can write it), one file per
+    repository: one repository's load or approval must not change what another one's gates read."""
+    copy = trusted_main_copy(work_dir, repo_name)
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_text(sha + "\n")
 
 
 def sync_work_main(work_repo: Path, sha: str) -> None:
@@ -101,7 +103,7 @@ def init_or_sync(work_repo: Path, work_dir: Path, root: Path | None = None) -> s
                     f"({sha[:10]}). For a fresh run, delete {trusted} first."
                 )
             sync_work_main(work_repo, sha)
-    write_copy(work_dir, sha)
+    write_copy(work_dir, work_repo.name, sha)
     return sha
 
 
@@ -122,4 +124,4 @@ def approve(work_repo: Path, work_dir: Path, key: str, base: str, root: Path | N
         )
     _git(trusted, "update-ref", "refs/heads/main", new, old)
     sync_work_main(work_repo, new)
-    write_copy(work_dir, new)
+    write_copy(work_dir, work_repo.name, new)

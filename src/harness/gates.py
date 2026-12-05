@@ -236,8 +236,19 @@ def check_lineage(repo: Path, base: str, head: str, head_name: str) -> None:
             )
 
 
-def check_trusted_main(cfg: dict, base: str) -> None:
-    """Early check: `base` must be the trusted main the host recorded (fails closed when required).
+TRUSTED_MAIN_DIR = "trusted-main"  # <work_dir>/trusted-main/<repo name>.txt, one per repository
+
+
+def trusted_main_copy(work_dir: Path, repo_name: str) -> Path:
+    """Where the host writes its copy of `repo_name`'s trusted main, a hint for the gates."""
+    if not repo_name or repo_name in (".", "..") or "/" in repo_name:
+        raise HarnessError(f"no trusted-main copy for a repository named {repo_name!r}")
+    return work_dir / TRUSTED_MAIN_DIR / f"{repo_name}.txt"
+
+
+def check_trusted_main(cfg: dict, base: str, repo: Path) -> None:
+    """Early check: `base` must be the trusted main the host recorded for `repo` (fails closed
+    when required).
 
     The container can write this copy, so the authoritative check is the host's `advance_main`.
     """
@@ -246,7 +257,7 @@ def check_trusted_main(cfg: dict, base: str) -> None:
     work = cfg.get("project", {}).get("work_dir")
     if not work:
         raise HarnessError("require_trusted_main is set but project.work_dir is not")
-    copy = Path(work) / "trusted-main.txt"
+    copy = trusted_main_copy(Path(work), repo.name)
     if not copy.is_file():
         raise HarnessError(f"{copy} is missing: cannot tell which main is trusted")
     if copy.read_text().strip() != base:
@@ -269,7 +280,7 @@ def run_gates(
     base = _git(repo, "rev-parse", base).strip()
     head = _git(repo, "rev-parse", head).strip()
     check_lineage(repo, base, head, head_name)
-    check_trusted_main(cfg, base)
+    check_trusted_main(cfg, base, repo)
 
     changes = changed_files(repo, base, head)
     test_globs = commands.get("test_globs", ["tests/*"])

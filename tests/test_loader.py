@@ -166,7 +166,7 @@ def test_load_creates_the_trusted_repo_and_resets_the_work_repo(tmp_path):
     kit, root = tmp_path / "kit", tmp_path / "trusted"
     real_load(kit, root, repo)
     assert g(root / "r.git", "rev-parse", "main") == base
-    assert (kit / "work" / "trusted-main.txt").read_text().strip() == base
+    assert (kit / "work" / "trusted-main" / "r.txt").read_text().strip() == base
     g(repo, "checkout", "-q", "--detach")
     g(repo, "commit", "-q", "--allow-empty", "-m", "worker")  # a worker moves main: reset on load
     g(repo, "branch", "-f", "main", "HEAD")

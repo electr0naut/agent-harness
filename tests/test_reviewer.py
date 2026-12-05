@@ -434,7 +434,7 @@ def test_worker_commit_on_the_work_repos_main_changes_nothing_trusted(world):
     branch = git(repo, "rev-parse", "harness/PRC-1")
     assert git(tr, "rev-parse", "main") == branch  # the trusted main moved over the ticket only
     assert git(repo, "rev-parse", "main") == branch  # and the work repo was reset to it
-    assert (kit / "work" / "trusted-main.txt").read_text().strip() == branch
+    assert (kit / "work" / "trusted-main" / "repo.txt").read_text().strip() == branch
 
 
 def test_stale_base_blocks_and_trusted_main_stays(world):
