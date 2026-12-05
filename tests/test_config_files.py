@@ -99,3 +99,16 @@ def test_host_config_pins_the_model_and_effort_of_refuting_and_proving():
     pinned = {"model": "claude-sonnet-5-5", "effort": "high"}
     assert reviewer.step_settings(host, "refute") == pinned
     assert reviewer.step_settings(host, "prove") == pinned
+
+
+def test_gates_outlast_a_mutation_run_and_its_retry_for_every_repository():
+    """The host stops the gates at cmd_timeout_s; a mutation run and its one retry each take up to
+    time_cap_s inside them (RCD-11 was stopped at 1500 s with a 1800 s cap)."""
+    from harness import repos
+
+    base = tomllib.loads((KIT / "harness.host.toml").read_text())
+    names = [None, *base["repos"]]
+    for name in names:
+        cfg = repos.effective(base, Path("/x") / name, KIT) if name else base
+        cap = int(cfg["mutation"]["time_cap_s"])
+        assert int(cfg["gates"]["cmd_timeout_s"]) >= 2 * cap + 300, name

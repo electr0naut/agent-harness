@@ -43,3 +43,7 @@ max_children = 2
 # mutation run takes about as long as starting one server per mutant, however many workers there
 # are. RCD-9's 239 mutants did not fit in the default 900 seconds.
 time_cap_s = 1800
+
+[gates]
+# Two mutation runs at time_cap_s each, plus the tests (RCD-11's gates were stopped at the base 1500).
+cmd_timeout_s = 4200

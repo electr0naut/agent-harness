@@ -190,8 +190,9 @@ require_trusted_main = true
 max_collect_bytes = 5000000
 # The gates run inside the container as `hermes`, started by the host runner (gatekeeper.host).
 gates_cmd = "docker exec --user hermes hermes /srv/lab/agent-harness/.venv-container/bin/python -m harness.gates --config /srv/lab/agent-harness/harness.toml --repo {repo} --base {base} --head {head} --branch {branch} --overlay {overlay} --implement {implement} --acs {acs} --report {report}"
-# longer than mutation.time_cap_s, which runs inside this command
-cmd_timeout_s = 1500
+# longer than two mutation runs (an errored run is retried once), each capped at mutation.time_cap_s,
+# plus the tests: the host stops the gates at this limit
+cmd_timeout_s = 2400
 
 # Set host = true only after `gatekeeper` is removed from kanban.dispatch_profiles (else both would work the card).
 [gatekeeper]
