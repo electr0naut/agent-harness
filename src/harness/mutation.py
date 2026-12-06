@@ -78,9 +78,14 @@ def parse_show(text: str) -> tuple[str, str] | None:
     return (removed, added) if removed is not None and added is not None else None
 
 
+def mutant_tail(mutant: str) -> str:
+    """`pkg.a.x_sub__mutmut_3` -> `x_sub`: mutmut's name for the function, without the module."""
+    return mutant.rsplit(".", 1)[-1].split("__mutmut_")[0]
+
+
 def function_name(mutant: str) -> str:
     """`pkg.a.x_sub__mutmut_3` -> `sub`; `pkg.a.xǁKlassǁrun__mutmut_1` -> `run`."""
-    tail = mutant.rsplit(".", 1)[-1].split("__mutmut_")[0]
+    tail = mutant_tail(mutant)
     return tail.split("ǁ")[-1] if "ǁ" in tail else tail.removeprefix("x_")
 
 
@@ -110,6 +115,29 @@ def locate(source: str, func: str, original: str) -> list[int]:
                 if lines[n - 1].strip() == original.strip():
                     hits.append(n)
     return sorted(set(hits))
+
+
+def changed_functions(source: str, lines: set[int]) -> list[str]:
+    """mutmut's names (`x_func`, `xǁKlassǁmethod`) for the top-level functions and the methods of
+    top-level classes that hold one of `lines`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    funcs = ast.FunctionDef | ast.AsyncFunctionDef
+    found = [(n, f"x_{n.name}") for n in tree.body if isinstance(n, funcs)]
+    found += [
+        (n, f"xǁ{c.name}ǁ{n.name}")
+        for c in tree.body
+        if isinstance(c, ast.ClassDef)
+        for n in c.body
+        if isinstance(n, funcs)
+    ]
+    return sorted(
+        name
+        for node, name in found
+        if any(node.lineno <= line <= (node.end_lineno or node.lineno) for line in lines)
+    )
 
 
 def ac_for_tests(implement: dict) -> dict[str, list[str]]:
@@ -146,6 +174,12 @@ def run_python(
     )
     if not src:
         return {"ran": False, "skipped": "no changed source lines to mutate"}
+    # mutmut mutates every function of a file. Left to itself it spends the time cap on functions
+    # the diff never touched, and the mutants on the changed lines are cut off: name the functions
+    targets = sorted({f for p in src for f in changed_functions((wt / p).read_text(), changed[p])})
+    if not targets:
+        return {"ran": False, "skipped": "no changed line is inside a function"}
+    go += "".join(f" {shlex.quote(f'*.{f}__mutmut_*')}" for f in targets)
     parents = {Path(p).parent for p in src}
     # mutmut walks a source folder to the bottom and stops on a file it meets twice, so a folder
     # under another one named here must not be named itself
@@ -178,11 +212,14 @@ def run_python(
         incomplete = code == 124
         _, listing = run(f"{cmd} results --all true", wt, 60)
         status = parse_results(listing)
+        if "nothing matches" in out:
+            return {"ran": False, "skipped": "mutmut made no mutant in the changed functions"}
         if not status:
             return {"ran": True, ERRORED: True,
                     "error": f"mutmut produced no results (exit {code}): {out[-300:]}"}  # fmt: skip
+        status = {n: v for n, v in status.items() if mutant_tail(n) in targets}
         unchecked = sum(1 for v in status.values() if v == "not checked")
-        if unchecked < len(status):
+        if status and unchecked < len(status):
             break
         # mutmut's own first test run failed and nothing was tested. A test that reads the text
         # of a source file fails on mutmut's rewritten copy of it: leave that test out and go again

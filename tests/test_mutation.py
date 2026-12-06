@@ -77,7 +77,7 @@ class FakeMutmut:
 
     def __call__(self, command, cwd, timeout):
         self.calls.append(command)
-        if command.endswith(" run"):
+        if command.split()[1] == "run":
             return self.run_code, "done"
         if "results" in command:
             return 0, self.results
@@ -110,6 +110,7 @@ IMPL = {
     ]
 }  # noqa: E501
 CHANGED = {"pkg/calc.py": {5, 6, 7, 8}, "tests/t.py": {1, 2}}
+ONLY = " '*.x_clamp__mutmut_*'"  # the run names the one function CHANGED touches
 
 
 def fake_for(pkg_):
@@ -635,7 +636,7 @@ class StatsFailThenPass(FakeMutmut):
         self.fails, self.line, self.runs = fails, line, 0
 
     def __call__(self, command, cwd, timeout):
-        if command.endswith(" run"):
+        if command.split()[1] == "run":
             self.runs += 1
             self.cfgs = [*getattr(self, "cfgs", []), (cwd / "setup.cfg").read_text()]
             if self.runs <= self.fails:
@@ -694,7 +695,7 @@ def test_mutmut_runs_with_the_configured_number_of_workers(pkg):
     cfg = {**CFG, "mutation": {**CFG["mutation"], "max_children": 2}}
     rep = run(pkg, fake, cfg=cfg)
     assert [c for c in fake.runs if " run" in c] == [
-        f"{CFG['mutation']['cmd']} run --max-children 2"
+        f"{CFG['mutation']['cmd']} run --max-children 2{ONLY}"
     ]
     assert rep["killed"] == 1
 
@@ -703,7 +704,7 @@ def test_mutmut_runs_with_its_own_number_of_workers_when_none_is_configured(pkg)
     base = fake_for(pkg)
     fake = Recording(shows=base.shows, tests=base.tests)
     run(pkg, fake)
-    assert [c for c in fake.runs if c.endswith(" run")] == [f"{CFG['mutation']['cmd']} run"]
+    assert [c for c in fake.runs if " run" in c] == [f"{CFG['mutation']['cmd']} run{ONLY}"]
 
 
 @pytest.mark.parametrize("value", [0, -1, "2", 1.5, True])
@@ -744,7 +745,7 @@ def test_an_errored_mutmut_run_is_retried_with_half_the_workers_and_its_result_u
     fake, cfg = flaky(heals=True)
     rep = gate_field(cfg, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
     runs = [c for c in fake.calls if " run" in c]
-    assert runs == ["mutmut run --max-children 4", "mutmut run --max-children 2"]
+    assert runs == [f"mutmut run --max-children 4{ONLY}", f"mutmut run --max-children 2{ONLY}"]
     assert rep.get("error") is None and rep["killed"] == 1 and rep["blocking"] is False
     assert "failed" not in rep and mutation.ERRORED not in rep
     assert rep["retried"]["workers"] == 2 and "crash number 1" in rep["retried"]["first_error"]
@@ -754,7 +755,9 @@ def test_an_errored_mutmut_run_is_retried_with_half_the_workers_and_its_result_u
 def test_a_mutmut_run_that_errors_twice_fails_with_both_errors(pkg):
     fake, cfg = flaky(heals=False, max_children=1)
     rep = gate_field(cfg, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
-    assert [c for c in fake.calls if " run" in c] == ["mutmut run --max-children 1"] * 2  # min 1
+    assert [c for c in fake.calls if " run" in c] == [
+        f"mutmut run --max-children 1{ONLY}"
+    ] * 2  # min 1
     assert rep["failed"] is True and rep["blocking"] is True and mutation.ERRORED not in rep
     assert "errored twice" in rep["error"]
     assert "crash number 1" in rep["error"] and "crash number 2" in rep["error"]
@@ -764,14 +767,14 @@ def test_without_max_children_the_retry_takes_half_the_cores(pkg, monkeypatch):
     monkeypatch.setattr(mutation.os, "cpu_count", lambda: 8)
     fake = Flaky(heals=False)
     rep = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
-    assert fake.calls[0] == "mutmut run" and rep["retried"]["workers"] == 4
+    assert fake.calls[0] == f"mutmut run{ONLY}" and rep["retried"]["workers"] == 4
 
 
 def test_a_mutmut_time_cap_with_results_is_not_retried(pkg):
     fake = fake_for(pkg)
     fake.run_code = 124
     rep = gate_field(CFG, pkg, CHANGED, IMPL, ["tests/*"], is_test_file, run=fake)
-    assert [c for c in fake.calls if c.endswith(" run")] == ["mutmut run"]
+    assert [c for c in fake.calls if " run" in c] == [f"mutmut run{ONLY}"]
     assert rep["incomplete"] is True and "retried" not in rep and "failed" not in rep
 
 
@@ -853,3 +856,39 @@ def test_a_mutation_run_that_errored_twice_fails_the_gates(calc_repo, monkeypatc
     assert rep["mutation"]["failed"] is True and rep["passed"] is False
     assert "mutmut crashed 1" in rep["mutation"]["error"]
     assert "mutmut crashed 2" in rep["mutation"]["error"]
+
+
+# ---- only the changed functions are run ----
+
+
+def test_changed_functions_names_functions_and_methods_that_hold_a_changed_line():
+    source = "def a():\n    return 1\n\n\nclass K:\n    def run(self):\n        return 2\n\n\nasync def b():\n    return 3\n\n\nX = 1\n"
+    assert mutation.changed_functions(source, {2, 7}) == ["x_a", "xǁKǁrun"]
+    assert mutation.changed_functions(source, {11, 14}) == ["x_b"]
+    assert mutation.changed_functions("def (:\n", {1}) == []
+
+
+def test_mutmut_is_told_to_run_only_the_functions_the_diff_touches(pkg):
+    fake = fake_for(pkg)
+    run(pkg, fake)
+    assert fake.calls[0] == f"mutmut run{ONLY}"
+    assert not [c for c in fake.calls if "x_old" in c]  # never shown: its function is unchanged
+
+
+def test_changed_lines_outside_every_function_have_nothing_to_mutate(pkg):
+    (pkg / "pkg" / "calc.py").write_text("LIMIT = 3\n\n\ndef old(a):\n    return a + 1\n")
+    fake = fake_for(pkg)
+    rep = run(pkg, fake, changed={"pkg/calc.py": {1}})
+    assert rep == {"ran": False, "skipped": "no changed line is inside a function"}
+    assert fake.calls == []
+
+
+def test_a_changed_function_mutmut_makes_no_mutant_in_is_skipped_not_an_error(pkg):
+    class Nothing(FakeMutmut):
+        def __call__(self, command, cwd, timeout):
+            if command.split()[1] == "run":
+                return 1, "AssertionError: Filtered for specific mutants, but nothing matches"
+            return super().__call__(command, cwd, timeout)
+
+    rep = run(pkg, Nothing(results=""))
+    assert rep == {"ran": False, "skipped": "mutmut made no mutant in the changed functions"}
