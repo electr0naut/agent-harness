@@ -209,3 +209,47 @@ def test_the_reviewed_table_matches_the_order():
         "FXL-51": ["acc-sessions-step4-page.test.js", "acc-sessions-page.test.js"],
         "FXL-52": ["acc-resend-early.test.js"],
     }  # fmt: skip
+
+
+# ---- a test that passed before and fails once is run again before it counts as a regression ----
+
+
+class TwoRuns(Suite):
+    """`later`, when set, is what the scorer reports from its second call of a pass on."""
+
+    later = None
+
+    def score(self, cfg, repo, hidden, root=None):
+        sha, rows, names = super().score(cfg, repo, hidden, root)
+        if self.later is not None and self.scored % 2 == 0:
+            rows = list(self.later)
+        return sha, rows, names
+
+
+def second_landing(w, monkeypatch, later):  # noqa: F811
+    """FXL-17 lands with every hidden test passing; at FXL-14's landing `OTHER > two` fails."""
+    suite = TwoRuns(w, monkeypatch, {})
+    landed(w)
+    finish(suite)
+    assert suite.scored == 1  # nothing failed: one run
+    passing = list(suite.rows)
+    suite.result(f"{OTHER} > two", "fail")
+    suite.scored, suite.later = 0, passing if later == "pass" else list(suite.rows)
+    w.land("FXL-14")
+    finish(suite)
+    return suite
+
+
+def test_a_passed_test_that_fails_once_and_passes_on_the_rerun_is_no_regression(w, monkeypatch):  # noqa: F811
+    suite = second_landing(w, monkeypatch, "pass")
+    result = w.entry("FXL-14")["result"]
+    assert suite.scored == 2 and result["regressions"] == [] and not w.entry("FXL-14")["held"]
+    md = publish.read_outbox(w.root)[-1]["files"]["docs/runs/FXL-14.md"]
+    assert "passed when the suite ran again" in md and f"`test/{OTHER} > two`" in md
+
+
+def test_a_passed_test_that_fails_twice_is_a_regression_and_holds(w, monkeypatch):  # noqa: F811
+    suite = second_landing(w, monkeypatch, "fail")
+    result = w.entry("FXL-14")["result"]
+    assert suite.scored == 2 and result["regressions"] == [f"test/{OTHER} > two"]
+    assert w.entry("FXL-14")["held"]

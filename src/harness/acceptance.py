@@ -157,6 +157,16 @@ def run(
     status = {tid: s for tid, s in rows if file_of(tid) in names}
     prev = read_history(history)
     before = set(prev["passed"])
+    # A test that passed before and fails now may only have lost a race for the machine: the whole
+    # suite runs once more, and a test that passes there is a pass, named in the evidence. One that
+    # fails twice, or that no longer exists, stays a regression.
+    suspects = {t for t in before if t in status and status[t] != "pass"}
+    on_rerun: list[str] = []
+    if suspects:
+        sha2, rows2, _ = isolated.score(cfg, repo, hidden, root)
+        again = {tid for tid, s in rows2 if s == "pass"} if sha2 == sha else set()
+        on_rerun = sorted(suspects & again)
+        status.update(dict.fromkeys(on_rerun, "pass"))
     now_pass = {tid for tid, s in status.items() if s == "pass"}
     regressions = sorted(before - now_pass)  # a test that vanished counts: it no longer passes
     # retired on purpose and not passing: named apart, so it can never hide another regression
@@ -183,6 +193,7 @@ def run(
         "total": sum(x["total"] for x in per_file),
         "newly_passing": sorted(now_pass - before),
         "regressions": regressions,
+        "passed_on_rerun": on_rerun,
         "retired": retired,
         "failing": sorted([t, s] for t, s in status.items() if s != "pass"),
         # from every result row, not from `status`: two tests of one name must not hide one another
@@ -229,6 +240,12 @@ def markdown(summary: dict) -> str:
     if "failing" in summary:
         out.append("Failing hidden tests, by name:")
         out.extend([f"- `{t}` ({s})" for t, s in summary["failing"]] or ["- none"])
+        out.append("")
+    if summary.get("passed_on_rerun"):
+        out.append(
+            "Failed in the first run and passed when the suite ran again (counted as passing): "
+            + ", ".join(f"`{r}`" for r in summary["passed_on_rerun"])
+        )
         out.append("")
     out.append(
         f"Newly passing: {len(summary['newly_passing'])}. "
