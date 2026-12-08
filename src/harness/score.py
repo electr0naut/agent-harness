@@ -19,6 +19,7 @@ from . import HarnessError, trusted
 from .gates import deps_dir, run_cmd, split_id, worktree
 
 KIT = Path("/srv/lab/agent-harness")
+UNHANDLED = "vitest unhandled errors"  # the suite Vitest reports a dead worker under
 
 
 def parse_junit(xml_path: Path, style: str = "pytest", sep: str = "::") -> list[tuple[str, str]]:
@@ -26,9 +27,26 @@ def parse_junit(xml_path: Path, style: str = "pytest", sep: str = "::") -> list[
 
     `pytest`: classname is the dotted module. `file`: classname is the test file path (Vitest); a
     case named after its own file is the runner's report that the file could not be loaded.
+
+    Vitest lists every test of a file whose worker died (killed for memory, say) as a case with no
+    failure, and reports the death once, apart, under `UNHANDLED`. Such a case never ran: it is an
+    error, not a pass. An unhandled error that names no file of the report puts every pass in doubt.
     """
+    root = ET.parse(xml_path).getroot()
+    cases = list(root.iter("testcase"))
+    crashed: set[str] = set()
+    if style == "file":
+        files = {c.get("classname", "") for c in cases} - {UNHANDLED, ""}
+        for case in cases:
+            if case.get("classname") != UNHANDLED:
+                continue
+            text = case.get("name", "") + "".join(
+                (e.get("message") or "") + (e.text or "") for e in case
+            )
+            named = {f for f in files if f in text}
+            crashed |= named or files
     rows = []
-    for case in ET.parse(xml_path).getroot().iter("testcase"):
+    for case in cases:
         classname, name = case.get("classname", ""), case.get("name", "")
         unloadable = False
         if style == "file":
@@ -47,6 +65,8 @@ def parse_junit(xml_path: Path, style: str = "pytest", sep: str = "::") -> list[
             status = "error"
         elif case.find("skipped") is not None:
             status = "skip"
+        elif classname in crashed:
+            status = "error"
         rows.append((tid, status))
     return rows
 

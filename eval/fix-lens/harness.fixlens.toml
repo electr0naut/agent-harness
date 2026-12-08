@@ -44,7 +44,11 @@ proof_failure_types = ["AssertionError"]
 [score]
 # D20: how the hidden suite runs, in its own no-network container (never under work/). `{xml}` is
 # the report; the words are the entrypoint and its arguments.
-isolated_cmd = ["node", "node_modules/vitest/vitest.mjs", "run", "--reporter=junit", "--outputFile={xml}"]
+# Two files at a time and 8g: acc-reading.test.js alone reaches 2.5 GB (lines of 256 MiB and 1 GiB) and the
+# whole run, two files at a time, 4.5 GB. With one worker per processor in 2g the worker of that file was
+# killed and its 17 tests were counted as passes (FXL-81 to FXL-83).
+isolated_cmd = ["node", "node_modules/vitest/vitest.mjs", "run", "--maxWorkers=2", "--reporter=junit", "--outputFile={xml}"]
+isolated_memory = "8g"
 junit_style = "file"
 hidden_glob = "*.test.js"
 tests_dir = "test"

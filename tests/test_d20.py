@@ -619,6 +619,27 @@ def test_scoring_runs_in_its_own_container_with_no_network(tmp_path):
     assert not list((w.kit / "work").rglob("acc-*.test.js"))
 
 
+def test_scoring_memory_is_2g_unless_the_configuration_says_otherwise(tmp_path):
+    w, hidden = score_world(tmp_path)
+    docker = FakeDocker(isolated.scratch_root(w.root))
+    run_score(w, hidden, docker)
+    argv = next(c for c in docker.calls if c[1] == "run")
+    assert argv[argv.index("--memory") + 1] == "2g"
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_memory": "4g"}
+    isolated.score(cfg, w.repo, hidden, w.root, docker)
+    argv = [c for c in docker.calls if c[1] == "run"][-1]
+    assert argv[argv.index("--memory") + 1] == "4g"
+
+
+def test_scoring_memory_that_is_not_a_size_is_refused(tmp_path):
+    w, hidden = score_world(tmp_path)
+    cfg = SCORE_CFG | {"host": {"container_mounts": ["/srv/lab"]}}
+    cfg["score"] = cfg["score"] | {"isolated_memory": "lots"}
+    with pytest.raises(HarnessError, match="isolated_memory: 'lots'"):
+        isolated.score(cfg, w.repo, hidden, w.root, FakeDocker(isolated.scratch_root(w.root)))
+
+
 def test_the_dependency_folder_is_mounted_read_only(tmp_path):
     w, hidden = score_world(tmp_path)
     deps = tmp_path / "deps" / "node_modules"

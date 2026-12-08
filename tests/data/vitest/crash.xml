@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<testsuites name="vitest tests" tests="4" failures="0" errors="1" time="0">
+    <testsuite name="test/zzcrash.test.js" timestamp="2026-12-08T13:57:21.206Z" hostname="host" tests="3" failures="0" errors="0" skipped="0" time="0">
+        <testcase classname="test/zzcrash.test.js" name="one" time="0">
+        </testcase>
+        <testcase classname="test/zzcrash.test.js" name="two" time="0">
+        </testcase>
+        <testcase classname="test/zzcrash.test.js" name="three" time="0">
+        </testcase>
+    </testsuite>
+    <testsuite name="vitest unhandled errors" timestamp="2026-12-08T13:57:21.208Z" hostname="host" tests="1" failures="0" errors="1" skipped="0" time="0">
+        <testcase classname="vitest unhandled errors" name="Unhandled Error: [vitest-pool]: Worker forks emitted error." time="0">
+            <error message="[vitest-pool]: Worker forks emitted error." type="Error">
+Error: [vitest-pool]: Worker forks emitted error.
+Caused by: Error: Worker exited unexpectedly with signal SIGKILL during started state while running test file /w/test/zzcrash.test.js
+            </error>
+        </testcase>
+    </testsuite>
+</testsuites>

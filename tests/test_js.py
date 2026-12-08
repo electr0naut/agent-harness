@@ -233,6 +233,26 @@ def test_score_reads_vitest_junit():
     ]
 
 
+def test_score_worker_that_died_is_an_error_not_a_pass():
+    # Vitest's report of a file whose worker was killed: three cases with no failure, and the death
+    # reported apart. The first of the three fails when it runs; none of them may count as a pass.
+    rows = dict(parse_junit(DATA / "crash.xml", "file", " > "))
+    assert [rows[f"test/zzcrash.test.js > {n}"] for n in ("one", "two", "three")] == ["error"] * 3
+
+
+def test_score_unhandled_error_naming_no_file_doubts_every_pass(tmp_path):
+    xml = tmp_path / "r.xml"
+    text = (
+        (DATA / "crash.xml")
+        .read_text()
+        .replace("while running test file /w/test/zzcrash.test.js", "")
+    )
+    xml.write_text(text.replace('name="one" time="0">', 'name="one" time="0"><failure/>'))
+    rows = dict(parse_junit(xml, "file", " > "))
+    assert rows["test/zzcrash.test.js > one"] == "fail"  # a real result stays what it is
+    assert rows["test/zzcrash.test.js > two"] == "error"
+
+
 def test_score_defaults_are_pytest_and_js_overrides_them():
     d = score_settings({})
     assert d["style"] == "pytest" and d["hidden_glob"] == "test_*.py" and d["sep"] == "::"

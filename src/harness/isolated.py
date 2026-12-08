@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -168,10 +169,15 @@ def score(
         report = f"harness-{uuid.uuid4().hex}.xml"  # a name the commit under test cannot know
         words = [w.format(xml=f"/w/{report}") for w in template]
         image = cfg.get("score", {}).get("isolated_image") or default_image(docker)
+        memory = str(cfg.get("score", {}).get("isolated_memory", "2g"))
+        if not re.fullmatch(r"[1-9][0-9]*[mg]", memory):
+            raise HarnessError(
+                f"[score] isolated_memory: {memory!r} is not a size such as '2g' or '512m'"
+            )
         argv = [
             "docker", "run", "--rm", "--name", container, "--network", "none",
             "--user", f"{os.getuid()}:{os.getgid()}", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", "2g",
+            "--security-opt", "no-new-privileges", "--pids-limit", "512", "--memory", memory,
             "-e", "HOME=/tmp", *mounted, "-w", "/w", "--entrypoint", words[0], image, *words[1:],
         ]  # fmt: skip
         timeout = int(cfg.get("gates", {}).get("cmd_timeout_s", 600))
